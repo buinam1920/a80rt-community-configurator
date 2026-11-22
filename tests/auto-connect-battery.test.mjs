@@ -255,3 +255,21 @@ test('a receiver opened while the keyboard slept reads the configuration once th
     assert.ok(device.sent.every(packet=>packet[1]>=0x10&&packet[1]<=0x18),'only reads');
   }finally{device.sendReport=send;await restore();}
 });
+
+test('a sleeping keyboard is retried every 2.5 s without backing off, shown as asleep, and picked up within 3 s of waking',async()=>{
+  const device=new SleepyReceiver(77),{get,meta,restore}=await host('wake-fast',{permitted:[device]});
+  try{
+    device.asleep=true;device.linkLoss();await settle();
+    assert.match(get('connection-pill').children.at(-1).textContent,/Bàn phím đang ngủ/);
+    // Three tries while asleep: the delay must not grow (the old back-off reached 12 s here).
+    const before=device.sent.length;await wait(7800);await settle();
+    assert.ok(device.sent.length-before>=3,`retried at least 3 times in 7.8 s (got ${device.sent.length-before})`);
+    assert.ok(device.sent.slice(before).every(packet=>packet[1]===0x10),'asleep tries only ask for the battery, not a full read');
+    assert.match(get('message').textContent,/mất liên lạc với bàn phím/,'the message stays steady between tries');
+    device.asleep=false;device.blocks.device[17]=76;
+    await wait(2800);await settle();
+    assert.equal(meta()['Pin'],'76%','fresh battery within 3 s of waking');
+    assert.equal(get('battery-chip').dataset.stale,'false');
+    assert.match(get('message').textContent,/Đã đọc đủ 9/);
+  }finally{await restore();}
+});

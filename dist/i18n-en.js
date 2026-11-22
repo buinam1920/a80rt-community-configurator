@@ -819,6 +819,8 @@ export const EXACT = {
   'Dữ liệu & chẩn đoán': 'Data & diagnostics',
   'Các phần': 'Sections',
   'Khởi động cùng Windows': 'Start with Windows',
+  'Bàn phím đang ngủ': 'Keyboard asleep',
+  'Bấm một phím để đánh thức · app tự kết nối lại sau vài giây': 'Press a key to wake it · the app reconnects within a few seconds',
   'Chạy nền trong khay khi đăng nhập Windows': 'Runs in the tray when you sign in to Windows',
   'Không ghi được cài đặt khởi động cùng Windows.': 'Could not save the Start with Windows setting.',
   'Sẽ chạy nền khi đăng nhập Windows.': 'Will run in the tray when you sign in to Windows.',

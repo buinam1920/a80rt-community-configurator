@@ -179,12 +179,13 @@ function render(){
   ]:[['Kết nối','USB / 2.4 GHz'],['Trạng thái',source==='demo'?'Dữ liệu mẫu':hasData?'Bản đã lưu':'Đang chờ'],...(state.battery!=null?[['Pin',batteryText()]]:[])];
   $('device-meta').replaceChildren();for(const [label,value]of fields){const dt=document.createElement('dt');dt.textContent=label;const dd=document.createElement('dd');dd.textContent=value;$('device-meta').append(dt,dd);}
   $('connection-pill').className=`pill${connected?' connected':source==='demo'?' sample':''}`;
-  $('connection-pill').replaceChildren(document.createElement('i'),document.createTextNode(connected?(responding?'Đã nhận phản hồi':'Chờ phản hồi'):source==='demo'?'Dữ liệu mẫu':'Chưa kết nối'));
+  const asleep=!!state.sleeping&&!responding;
+  $('connection-pill').replaceChildren(document.createElement('i'),document.createTextNode(asleep?'Bàn phím đang ngủ':connected?(responding?'Đã nhận phản hồi':'Chờ phản hồi'):source==='demo'?'Dữ liệu mẫu':'Chưa kết nối'));
   setText('source-stat',describeSource());setText('source-note',state.snapshot?`${state.snapshot.complete?'Đủ 9 nhóm':hasData?'Bản đọc chưa đủ':'Chưa đọc cấu hình'} · ${time(state.snapshot.createdAt)}`:'Sẵn sàng kết nối');
   const count=Object.keys(state.snapshot?.blocks??{}).length;$('blocks-stat').replaceChildren(document.createTextNode(`${count} `));const total=document.createElement('em');total.textContent='/ 9';$('blocks-stat').append(total);
   setText('blocks-note',state.reading?`Đang đọc · ${Math.round(state.progress)}%`:hasData?'Xuất được JSON':'Thông tin, phím, Fn, RT và đèn');
-  setText('next-title',state.connecting?'Đang mở kết nối…':connected?(responding?'Bàn phím đã phản hồi':'Đã mở kết nối · chờ phản hồi'):source==='demo'?'Khám phá bằng dữ liệu mẫu':'Bắt đầu');
-  setText('next-copy',connected?`${transportName(device)} · bấm Đọc cấu hình`:source==='demo'?'Chọn phím để xem thông số mẫu.':'Cắm cáp USB hoặc đầu thu 2.4 GHz. Đóng driver hãng.');
+  setText('next-title',asleep?'Bàn phím đang ngủ':state.connecting?'Đang mở kết nối…':connected?(responding?'Bàn phím đã phản hồi':'Đã mở kết nối · chờ phản hồi'):source==='demo'?'Khám phá bằng dữ liệu mẫu':'Bắt đầu');
+  setText('next-copy',asleep?'Bấm một phím để đánh thức · app tự kết nối lại sau vài giây':connected?`${transportName(device)} · bấm Đọc cấu hình`:source==='demo'?'Chọn phím để xem thông số mẫu.':'Cắm cáp USB hoặc đầu thu 2.4 GHz. Đóng driver hãng.');
   setText('keyboard-caption',source==='empty'||(!hasData&&source==='device')?'Chưa đọc dữ liệu từ bàn phím':source==='demo'?'Mẫu minh họa · không phải dữ liệu thiết bị':state.reading?'Đang nhận cấu hình…':`${describeSource()} · ${state.snapshot.complete?'đã đọc đủ':'còn thiếu nhóm dữ liệu'}`);
   setText('read-label',state.reading?`Đang đọc · ${FULL_BLOCKS.find(b=>b.id===state.activeBlock)?.name??'cấu hình'}`:'Đọc cấu hình hiện tại');
   setText('read-detail',state.reading?`${Math.round(state.progress)}% · có thể dừng bất cứ lúc nào`:'9 nhóm cấu hình · xử lý trong trình duyệt');
@@ -210,7 +211,7 @@ const devicePriority=device=>device.productId===0x80a1?0:device.productId===0xfe
 async function connect(permitted=null){
   if(!supported||state.connecting||state.reading)return;
   invalidateImports();
-  clearMessage();state.connecting=true;render();let reader,previous=null;
+  if(!state.sleeping)clearMessage();state.connecting=true;render();let reader,previous=null;
   try{
     if(!await acquireDeviceLock()){message('Cửa sổ A80RT khác đang dùng bàn phím.',true);return;}
     const devices=Array.isArray(permitted)?permitted:await navigator.hid.requestDevice({filters:DEVICE_FILTERS.map(filter=>({...filter}))});
@@ -228,7 +229,7 @@ async function connect(permitted=null){
     try{state.capability=identifyDevice(reader.device);}catch{state.capability=null;}state.progress=0;state.snapshot.session=reader.getState();
     if(isReceiver()&&state.battery==null)restoreLastBattery();
     syncBatteryPolling();
-    message(`Đã kết nối qua ${transportName(reader.device)}. Bấm Đọc cấu hình.`);
+    if(!state.sleeping)message(`Đã kết nối qua ${transportName(reader.device)}. Bấm Đọc cấu hình.`);
   }catch(error){if(reader)await reader.close().catch(()=>{});if(!state.reader){dropDeviceLock();if(previous&&!state.session){state.session=previous.session;state.capability=previous.capability;state.snapshot=previous.snapshot;}}message(error.name==='NotAllowedError'?'Trình duyệt chưa cấp quyền kết nối. Hãy mở trang trực tiếp trong Chrome/Edge rồi thử lại.':`Kết nối chưa thành công: ${error.message}`,true);}
   finally{state.connecting=false;render();}
 }
@@ -237,7 +238,7 @@ async function disconnect(){
   await editors?.cancelCalibration();
   const reader=state.reader;state.reader=null;state.reading=false;state.activeBlock=null;state.applyAbort?.abort();
   if(reader)await reader.close().catch(()=>{});
-  dropDeviceLock();setBattery(null);autoConnectPaused=true;clearTimeout(relinkTimer);relinkTimer=null;
+  dropDeviceLock();state.sleeping=false;setBattery(null);autoConnectPaused=true;clearTimeout(relinkTimer);relinkTimer=null;
   render();
 }
 async function read(){
@@ -669,7 +670,7 @@ function setBattery(value){
   syncBatteryPolling();
   const previous=state.battery??null,wasStale=!!state.batteryStale;
   state.battery=value;state.batteryStale=false;
-  if(value!=null){state.batteryAt=Date.now();saveLastBattery();}
+  if(value!=null){state.batteryAt=Date.now();saveLastBattery();state.sleeping=false;}
   renderBattery();
   if(value!=null){
     for(const threshold of [20,10])if(value<=threshold&&batteryWarned>threshold){batteryWarned=threshold;const text=`Pin còn ${value}% · cắm sạc sớm`;toast(text,'warning');systemNotify(text,'warning');}
@@ -721,25 +722,31 @@ async function autoConnect(reason){
   if(!devices.length){if(reason==='start'&&!state.snapshot)message('Bấm Kết nối, chọn “A80RT U” (cáp) hoặc “A80RT U Dongle” (đầu thu). Lần sau app tự kết nối.');return;}
   if(autoConnectBlocked()||mode()==='demo'||(state.session&&state.session.diff().length))return;
   await connect(devices);
+  if(state.reader&&isReceiver()&&!await probeBattery())return;
   if(state.reader&&state.capability&&!state.session)await read();
+}
+async function probeBattery(){
+  const reader=state.reader;
+  try{const bytes=await reader.transport.readBlock(0x10,32);if(state.reader!==reader)return false;state.sleeping=false;setBattery(batteryOf(bytes));return true;}
+  catch{if(state.reader===reader){markBatteryStale();render();}return false;}
 }
 // ---------- Mất liên lạc qua đầu thu ----------
 // Đầu thu vẫn cắm (Windows không báo ngắt) nhưng báo 55 FC 04: bàn phím ngủ, tắt hoặc
 // mất ghép. Transport đã đóng phiên; bỏ reader cũ để tự kết nối lại được, giữ bản nháp.
 // Thử lại thưa dần (3→30 s), chỉ gửi lệnh đọc; không bao giờ tự phát lại một lần Áp dụng.
-let relinkTimer=null,relinkDelay=0;
+let relinkTimer=null,relinkDelay=0;const RELINK_MS=2500;
 async function onLinkLost(reader){
   if(state.reader!==reader)return;
   invalidateImports();
   state.reader=null;state.reading=false;state.activeBlock=null;state.applyAbort?.abort();
-  dropDeviceLock();markBatteryStale();render();
+  dropDeviceLock();state.sleeping=true;markBatteryStale();render();
   message('Đầu thu mất liên lạc với bàn phím. Bấm một phím để đánh thức — app tự kết nối lại.',true);
   await editors?.cancelCalibration();await reader.close().catch(()=>{});
   scheduleRelink();
 }
 function scheduleRelink(){
   clearTimeout(relinkTimer);
-  relinkDelay=Math.min(relinkDelay?relinkDelay*2:3000,30000);
+  relinkDelay=RELINK_MS;
   relinkTimer=setTimeout(async()=>{
     relinkTimer=null;if(autoConnectPaused||state.reader)return;
     if(await autoConnect('relink')==='draft')return;

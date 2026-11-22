@@ -175,8 +175,8 @@ function render(){
   setText('device-sub',source==='demo'?'DỮ LIỆU MẪU · MINH HỌA':connected?transportName(device).toLocaleUpperCase('vi-VN'):source==='import'?'BẢN ĐỌC TỪ TỆP JSON':'LEOBOG A80RT / A80RT U');
   const fields=connected?[
     ['Kết nối',transportName(device)],['VID / PID',`${hex(device.vendorId)} / ${hex(device.productId)}`],['Gói tin',`${state.reader.interface.packetSize} byte`],['Trạng thái',responding?'Đã nhận phản hồi':'Đã mở · chưa có phản hồi'],
-    ...(isReceiver()?[['Pin',state.battery==null?'Đọc cấu hình để xem':`${state.battery}%`]]:[]),
-  ]:[['Kết nối','USB / 2.4 GHz'],['Trạng thái',source==='demo'?'Dữ liệu mẫu':hasData?'Bản đã lưu':'Đang chờ']];
+    ...(isReceiver()?[['Pin',batteryText()??'Đọc cấu hình để xem']]:[]),
+  ]:[['Kết nối','USB / 2.4 GHz'],['Trạng thái',source==='demo'?'Dữ liệu mẫu':hasData?'Bản đã lưu':'Đang chờ'],...(state.battery!=null?[['Pin',batteryText()]]:[])];
   $('device-meta').replaceChildren();for(const [label,value]of fields){const dt=document.createElement('dt');dt.textContent=label;const dd=document.createElement('dd');dd.textContent=value;$('device-meta').append(dt,dd);}
   $('connection-pill').className=`pill${connected?' connected':source==='demo'?' sample':''}`;
   $('connection-pill').replaceChildren(document.createElement('i'),document.createTextNode(connected?(responding?'Đã nhận phản hồi':'Chờ phản hồi'):source==='demo'?'Dữ liệu mẫu':'Chưa kết nối'));
@@ -226,6 +226,8 @@ async function connect(permitted=null){
     await reader.open();state.reader=reader;
     reader.transport.onSessionEnd(()=>{if(state.reader===reader&&reader.getState().linkLost)void onLinkLost(reader);});
     try{state.capability=identifyDevice(reader.device);}catch{state.capability=null;}state.progress=0;state.snapshot.session=reader.getState();
+    if(isReceiver()&&state.battery==null)restoreLastBattery();
+    syncBatteryPolling();
     message(`Đã kết nối qua ${transportName(reader.device)}. Bấm Đọc cấu hình.`);
   }catch(error){if(reader)await reader.close().catch(()=>{});if(!state.reader){dropDeviceLock();if(previous&&!state.session){state.session=previous.session;state.capability=previous.capability;state.snapshot=previous.snapshot;}}message(error.name==='NotAllowedError'?'Trình duyệt chưa cấp quyền kết nối. Hãy mở trang trực tiếp trong Chrome/Edge rồi thử lại.':`Kết nối chưa thành công: ${error.message}`,true);}
   finally{state.connecting=false;render();}
@@ -484,7 +486,7 @@ $('profile-confirm').addEventListener('click',()=>profileAction(()=>{
  if(state.session)loadProfile(pending.profile,state.session);else{if(state.reader)throw new Error('Đọc đủ cấu hình thiết bị trước khi đưa hồ sơ vào bản nháp.');installOfflineProfile(pending.profile);}
  clearProfilePreview();editors?.refresh();renderSelection();renderDraft();scheduleRecovery();profileStatus('Đã đưa vào bản nháp cục bộ. Chưa gửi thiết bị.');
 }));
-navigator.hid?.addEventListener('disconnect',async event=>{if(event.device===state.reader?.device||event.device?.productId===0xfefc){clearTimeout(relinkTimer);relinkTimer=null;}if(event.device===state.reader?.device){invalidateImports();const reader=state.reader;state.reader=null;dropDeviceLock();setBattery(null);state.reading=false;state.activeBlock=null;state.applyAbort?.abort();render();message('Bàn phím đã ngắt kết nối. Kiểm tra cáp USB rồi kết nối lại.',true);await editors?.cancelCalibration();await reader.close().catch(()=>{});}});
+navigator.hid?.addEventListener('disconnect',async event=>{if(event.device===state.reader?.device||event.device?.productId===0xfefc){clearTimeout(relinkTimer);relinkTimer=null;}if(event.device===state.reader?.device){invalidateImports();const reader=state.reader;state.reader=null;dropDeviceLock();markBatteryStale();state.reading=false;state.activeBlock=null;state.applyAbort?.abort();render();message('Bàn phím đã ngắt kết nối. Kiểm tra cáp USB rồi kết nối lại.',true);await editors?.cancelCalibration();await reader.close().catch(()=>{});}});
 // Thông báo cho phím tắt profile: toast trong app + thông báo Windows (nếu đã cho
 // phép). Âm thanh do chương trình nền a80rt_local.py phát khi dùng phím tắt toàn cục.
 let toastTimer;
@@ -509,7 +511,7 @@ function hotkeyReady(){const session=state.session;return mode()==='device'&&!!s
 function reportHotkeyState(active=false,freshBattery=false){
   if(!hotkeyBridge||typeof fetch==='undefined')return;
   const ready=hotkeyReady(),battery=state.battery??-1;if(!active&&!freshBattery&&ready===hotkeyReadySent&&battery===hotkeyBatterySent)return;hotkeyReadySent=ready;hotkeyBatterySent=battery;
-  fetch('./hotkeys/state',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:hotkeyClient,ready,active,battery})})
+  fetch('./hotkeys/state',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:hotkeyClient,ready,active,battery,batteryStale:!!state.batteryStale&&battery>=0})})
     .then(response=>response.json()).then(body=>{if(!body?.known)hotkeyReadySent=null;}).catch(()=>{hotkeyReadySent=null;});
 }
 async function switchPreset(preset,{global=false,event=null}={}){
@@ -621,17 +623,54 @@ $('notify-enable')?.addEventListener('click',async()=>{try{await Notification.re
 // ---------- Pin (chỉ khi không dây) ----------
 // Driver hãng: Electricity = byte 17 của khối thông tin (0x10), đọc lại 5 giây/lần
 // khi packLen==32. App đọc lại 5 giây/lần, chỉ lệnh đọc, bỏ qua khi đang bận.
+// Bàn phím ngủ/tắt/ngoài tầm thì không đọc được: giữ giá trị cuối cùng, đánh dấu
+// "lần cuối" kèm giờ đọc (không coi là số mới, không cảnh báo pin yếu lần nữa).
+// Giá trị cuối được lưu để lần mở sau (vd. khởi động cùng Windows khi phím đang ngủ) vẫn có số.
+const BATTERY_KEY='a80rt-last-battery';
+const clock=value=>new Date(value).toLocaleTimeString('vi-VN',{hour:'2-digit',minute:'2-digit'});
+function batteryText(){
+  if(state.battery==null)return null;
+  return state.batteryStale?`${state.battery}% · lần cuối ${clock(state.batteryAt)}`:`${state.battery}%`;
+}
+function saveLastBattery(){try{localStorage.setItem(BATTERY_KEY,JSON.stringify({value:state.battery,at:state.batteryAt}));}catch{}}
+function restoreLastBattery(){
+  try{
+    const saved=JSON.parse(localStorage.getItem(BATTERY_KEY)??'null');
+    if(Number.isInteger(saved?.value)&&saved.value>=0&&saved.value<=100&&Number.isFinite(saved.at)){state.battery=saved.value;state.batteryAt=saved.at;state.batteryStale=true;renderBattery();reportHotkeyState(false,true);}
+  }catch{}
+}
+function renderBattery(){
+  const value=state.battery,stale=!!state.batteryStale&&value!=null;
+  const chip=$('battery-chip'),fill=chip?.querySelector?.('i'),label=chip?.querySelector?.('b');
+  if(chip){chip.hidden=value==null;if(chip.dataset)chip.dataset.stale=String(stale);if(value!=null){if(chip.dataset)chip.dataset.level=value<=20?'low':value<=50?'mid':'ok';if(fill)fill.style.width=`${value}%`;if(label)label.textContent=`${value}%`;chip.title=stale?`Pin bàn phím ${value}% · lần cuối ${clock(state.batteryAt)} (bàn phím đang ngủ hoặc ngoài tầm)`:`Pin bàn phím ${value}% (đầu thu 2.4 GHz)`;}}
+  document.title=value==null?BASE_TITLE:`🔋${value}%${stale?'?':''} · ${BASE_TITLE}`;
+  try{if(value==null)navigator.clearAppBadge?.();else navigator.setAppBadge?.(value);}catch{}
+  syncBatteryHeartbeat();
+}
+// Không đọc được lúc này: giữ số cũ, chỉ đánh dấu là "lần cuối".
+function markBatteryStale(){
+  if(state.battery==null||state.batteryStale)return;
+  state.batteryStale=true;renderBattery();reportHotkeyState(false,true);render();
+}
+// Khay hệ thống (.exe) bỏ số pin sau 2 phút không có báo cáo (cửa sổ app đã đóng).
+// Khi bàn phím ngủ không còn lần đọc nào, nên báo lại mỗi phút để khay giữ số "lần cuối".
+let batteryHeartbeat=null;
+function syncBatteryHeartbeat(){
+  const want=state.battery!=null;
+  if(want&&!batteryHeartbeat){batteryHeartbeat=setInterval(()=>reportHotkeyState(false,true),60000);batteryHeartbeat?.unref?.();}
+  else if(!want&&batteryHeartbeat){clearInterval(batteryHeartbeat);batteryHeartbeat=null;}
+}
 const BASE_TITLE=document.title;
 const isReceiver=()=>state.reader?.device?.productId===0xfefc;
 function batteryOf(bytes){const value=bytes?.[17];return Number.isInteger(value)&&value<=100?value:null;}
 let batteryWarned=101;
+// value: một lần đọc mới từ bàn phím, hoặc null để bỏ hẳn (ngắt kết nối thủ công, phím có dây).
 function setBattery(value){
   syncBatteryPolling();
-  const previous=state.battery??null;state.battery=value;
-  const chip=$('battery-chip'),fill=chip?.querySelector?.('i'),label=chip?.querySelector?.('b');
-  if(chip){chip.hidden=value==null;if(value!=null){if(chip.dataset)chip.dataset.level=value<=20?'low':value<=50?'mid':'ok';if(fill)fill.style.width=`${value}%`;if(label)label.textContent=`${value}%`;chip.title=`Pin bàn phím ${value}% (đầu thu 2.4 GHz)`;}}
-  document.title=value==null?BASE_TITLE:`🔋${value}% · ${BASE_TITLE}`;
-  try{if(value==null)navigator.clearAppBadge?.();else navigator.setAppBadge?.(value);}catch{}
+  const previous=state.battery??null,wasStale=!!state.batteryStale;
+  state.battery=value;state.batteryStale=false;
+  if(value!=null){state.batteryAt=Date.now();saveLastBattery();}
+  renderBattery();
   if(value!=null){
     for(const threshold of [20,10])if(value<=threshold&&batteryWarned>threshold){batteryWarned=threshold;const text=`Pin còn ${value}% · cắm sạc sớm`;toast(text,'warning');systemNotify(text,'warning');}
     if(value>25)batteryWarned=101;
@@ -639,9 +678,10 @@ function setBattery(value){
   // The tray expires readings after two minutes. A successful poll is fresh
   // even when its value is unchanged; reporting it must not activate the window.
   reportHotkeyState(false,true);
-  if(previous!==value)render();
+  if(previous!==value||wasStale)render();
 }
 let batteryPolling=false,batteryTimer=null;
+const autoReadTried=new WeakSet();
 // Chỉ chạy khi đang nối qua đầu thu; dừng khi ngắt để không giữ tài nguyên vô ích.
 function syncBatteryPolling(){
   const want=!!state.reader&&isReceiver();
@@ -650,11 +690,14 @@ function syncBatteryPolling(){
 }
 async function pollBattery(){
   const reader=state.reader;
-  if(batteryPolling||!reader||!isReceiver()||!state.session||state.reading||state.connecting||state.applying||state.maintaining||presetSwitching)return;
-  batteryPolling=true;
-  try{const bytes=await reader.transport.readBlock(0x10,32);if(state.reader===reader)setBattery(batteryOf(bytes));}
-  catch{if(state.reader===reader)setBattery(null);/* Không giữ phần trăm cũ khi lần đọc mới thất bại. */}
+  if(batteryPolling||!reader||!isReceiver()||state.reading||state.connecting||state.applying||state.maintaining||presetSwitching)return;
+  batteryPolling=true;let answered=false;
+  try{const bytes=await reader.transport.readBlock(0x10,32);if(state.reader===reader){answered=true;setBattery(batteryOf(bytes));}}
+  catch{if(state.reader===reader)markBatteryStale();}
   finally{batteryPolling=false;}
+  // Đã mở đầu thu nhưng chưa đọc được cấu hình (phím ngủ lúc kết nối): phím vừa trả lời thì đọc luôn,
+  // giống tự kết nối. Mỗi lần mở chỉ thử một lần; không đọc khi có bản nháp.
+  if(answered&&state.reader===reader&&!state.session&&state.capability&&!autoReadTried.has(reader)){autoReadTried.add(reader);await read();}
 }
 // ---------- Tự kết nối ----------
 // Thiết bị đã cho phép một lần được trình duyệt nhớ: mở và đọc (chỉ đọc) mà không
@@ -689,7 +732,7 @@ async function onLinkLost(reader){
   if(state.reader!==reader)return;
   invalidateImports();
   state.reader=null;state.reading=false;state.activeBlock=null;state.applyAbort?.abort();
-  dropDeviceLock();setBattery(null);render();
+  dropDeviceLock();markBatteryStale();render();
   message('Đầu thu mất liên lạc với bàn phím. Bấm một phím để đánh thức — app tự kết nối lại.',true);
   await editors?.cancelCalibration();await reader.close().catch(()=>{});
   scheduleRelink();

@@ -61,19 +61,19 @@ test('battery polling replaces 80% with a critical reading and warns immediately
   }finally{await restore();}
 });
 
-test('a failed battery poll clears the old percentage and a later reading restores it',async()=>{
+test('a failed battery poll keeps the last value, marked as last known, until a fresh reading',async()=>{
   const device=new Receiver(80),{get,meta,pollBattery,restore}=await host('battery-stale',{permitted:[device]});
   const send=device.sendReport;
   try{
     device.sendReport=async()=>{throw new Error('battery read failed');};
     await pollBattery();
-    assert.equal(get('battery-chip').hidden,true);
-    assert.doesNotMatch(document.title,/80%/);
-    assert.notEqual(meta()['Pin'],'80%');
+    assert.equal(get('battery-chip').hidden,false,'the last value stays visible');
+    assert.equal(get('battery-chip').dataset.stale,'true','and is marked as last known');
+    assert.match(meta()['Pin'],/^80% · lần cuối \d\d:\d\d$/);
     device.sendReport=send;device.blocks.device[17]=3;
     await pollBattery();
     assert.equal(meta()['Pin'],'3%');
-    assert.equal(get('battery-chip').hidden,false);
+    assert.equal(get('battery-chip').dataset.stale,'false');
   }finally{device.sendReport=send;await restore();}
 });
 
@@ -95,10 +95,12 @@ test('unchanged successful battery polls refresh the native tray without changin
     assert.ok(posts.every(post=>post.battery===80&&post.ready&&!post.active),'freshness does not activate a background window');
     device.sendReport=async()=>{throw new Error('battery read failed');};
     await hosted.pollBattery();await settle();
-    assert.equal(posts.at(-1).battery,-1,'failed reads clear the native percentage');
+    assert.equal(posts.at(-1).battery,80,'a failed read keeps the last value in the tray');
+    assert.equal(posts.at(-1).batteryStale,true,'marked as last known');
     device.sendReport=send;
     await hosted.pollBattery();await settle();
-    assert.equal(posts.at(-1).battery,80,'a fresh reading restores the tray');
+    assert.equal(posts.at(-1).battery,80,'a fresh reading refreshes the tray');
+    assert.equal(posts.at(-1).batteryStale,false);
     await hosted.get('disconnect-button').trigger('click');await settle();
     assert.equal(posts.at(-1).battery,-1,'disconnect clears the tray');
   }finally{
@@ -156,7 +158,9 @@ test('a receiver link loss releases the stale reader and reconnects by reading o
     assert.equal(meta()['Pin'],'80%');
     device.asleep=true;device.linkLoss();await settle();
     assert.match(get('message').textContent,/mất liên lạc với bàn phím/);
-    assert.equal(get('battery-chip').hidden,true,'stale battery cleared');
+    assert.equal(get('battery-chip').hidden,false,'the last battery value stays while the keyboard sleeps');
+    assert.equal(get('battery-chip').dataset.stale,'true','marked as last known');
+    assert.match(meta()['Pin'],/^80% · lần cuối/);
     assert.equal(device.opened,false,'stale HID handle closed');
     device.asleep=false;const before=device.sent.length;
     await wait(3300);await settle();
@@ -218,4 +222,36 @@ test('re-plugging with an unconfirmed draft only warns and does not connect',asy
     assert.match(get('toast').textContent,/chưa tự kết nối/);
     assert.ok(session.diff().length>0,'draft edits are still there');
   }finally{await restore();}
+});
+
+test('the last battery value is saved and shown, marked, when the receiver opens while the keyboard sleeps',async()=>{
+  const store=new Map(),oldStorage=Object.getOwnPropertyDescriptor(globalThis,'localStorage');
+  Object.defineProperty(globalThis,'localStorage',{configurable:true,value:{getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
+  try{
+    const awake=new Receiver(64),first=await host('battery-save',{permitted:[awake]});
+    try{assert.equal(first.meta()['Pin'],'64%');}finally{await first.restore();}
+    assert.equal(JSON.parse(store.get('a80rt-last-battery')).value,64,'last reading saved');
+    // Next start: the receiver opens but the keyboard does not answer the configuration read.
+    const asleep=new Receiver(64);asleep.sendReport=async()=>{throw new Error('keyboard asleep');};
+    const second=await host('battery-restore',{permitted:[asleep]});
+    try{
+      assert.equal(second.get('battery-chip').hidden,false,'saved value shown');
+      assert.equal(second.get('battery-chip').dataset.stale,'true','as last known');
+      assert.match(second.meta()['Pin'],/^64% · lần cuối/);
+    }finally{await second.restore();}
+  }finally{if(oldStorage)Object.defineProperty(globalThis,'localStorage',oldStorage);else delete globalThis.localStorage;}
+});
+
+test('a receiver opened while the keyboard slept reads the configuration once the keyboard answers a battery poll',async()=>{
+  const device=new Receiver(70),send=device.sendReport;
+  device.sendReport=async()=>{throw new Error('keyboard asleep');};
+  const {get,meta,pollBattery,restore}=await host('battery-wake-read',{permitted:[device]});
+  try{
+    assert.doesNotMatch(get('message').textContent,/Đã đọc đủ 9/,'nothing read while asleep');
+    device.sendReport=send;
+    await pollBattery();await settle();
+    assert.match(get('message').textContent,/Đã đọc đủ 9/,'woken keyboard is read automatically');
+    assert.equal(meta()['Pin'],'70%');
+    assert.ok(device.sent.every(packet=>packet[1]>=0x10&&packet[1]<=0x18),'only reads');
+  }finally{device.sendReport=send;await restore();}
 });

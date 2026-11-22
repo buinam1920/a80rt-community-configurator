@@ -245,6 +245,7 @@ namespace A80RT {
         private static int _battery = -1;
         private static long _batteryTicks = 0;
         private static int _batteryShown = -2;
+        private static int _batteryStale = 0;
         private static int _batteryWarned = 101;
         private static Icon _baseIcon;
         private static IntPtr _batteryHicon = IntPtr.Zero;
@@ -521,20 +522,25 @@ namespace A80RT {
             long ticks = Interlocked.Read(ref _batteryTicks);
             // Không có báo cáo mới trong 2 phút (đóng cửa sổ app, rút đầu thu): bỏ số pin cũ.
             if (b >= 0 && (ticks == 0 || DateTime.UtcNow.Ticks - ticks > TimeSpan.FromMinutes(2).Ticks)) b = -1;
-            if (b == _batteryShown) return;
-            _batteryShown = b;
+            // Last known value while the keyboard sleeps: kept, drawn grey, no low-battery balloon.
+            bool stale = b >= 0 && Thread.VolatileRead(ref _batteryStale) == 1;
+            int shown = b < 0 ? -1 : b + (stale ? 1000 : 0);
+            if (shown == _batteryShown) return;
+            _batteryShown = shown;
             IntPtr old = _batteryHicon;
             if (b < 0) {
                 _tray.Icon = _baseIcon;
                 _tray.Text = BaseTrayText;
                 _batteryHicon = IntPtr.Zero;
             } else {
-                _batteryHicon = DrawBatteryIcon(b);
+                _batteryHicon = DrawBatteryIcon(b, stale);
                 _tray.Icon = Icon.FromHandle(_batteryHicon);
-                _tray.Text = "A80RT Configurator · Pin " + b + "%";
-                if (b <= 10 && _batteryWarned > 10) { _batteryWarned = 10; ShowLowBattery(b); }
-                else if (b <= 20 && _batteryWarned > 20) { _batteryWarned = 20; ShowLowBattery(b); }
-                if (b > 25) _batteryWarned = 101;
+                _tray.Text = stale ? "A80RT · Pin " + b + "% (lần cuối, phím đang ngủ)" : "A80RT Configurator · Pin " + b + "%";
+                if (!stale) {
+                    if (b <= 10 && _batteryWarned > 10) { _batteryWarned = 10; ShowLowBattery(b); }
+                    else if (b <= 20 && _batteryWarned > 20) { _batteryWarned = 20; ShowLowBattery(b); }
+                    if (b > 25) _batteryWarned = 101;
+                }
             }
             if (old != IntPtr.Zero) DestroyIcon(old);
         }
@@ -544,13 +550,13 @@ namespace A80RT {
         }
 
         // Icon khay 32x32: nền màu theo mức pin, số phần trăm ở giữa.
-        private static IntPtr DrawBatteryIcon(int b) {
+        private static IntPtr DrawBatteryIcon(int b, bool stale) {
             using (Bitmap bmp = new Bitmap(32, 32))
             using (Graphics g = Graphics.FromImage(bmp)) {
                 g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
                 g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
                 g.Clear(Color.Transparent);
-                Color fill = b <= 20 ? Color.FromArgb(229, 72, 77) : b <= 50 ? Color.FromArgb(240, 163, 94) : Color.FromArgb(70, 167, 88);
+                Color fill = stale ? Color.FromArgb(104, 112, 120) : b <= 20 ? Color.FromArgb(229, 72, 77) : b <= 50 ? Color.FromArgb(240, 163, 94) : Color.FromArgb(70, 167, 88);
                 using (SolidBrush brush = new SolidBrush(fill)) g.FillRectangle(brush, 0, 0, 32, 32);
                 string text = b >= 100 ? "99" : b.ToString();
                 using (Font font = new Font("Segoe UI", 15f, FontStyle.Bold, GraphicsUnit.Pixel))
@@ -829,6 +835,7 @@ namespace A80RT {
                             int battery = ExtractJsonInt(trimmed, "battery");
                             if (battery >= -1 && battery <= 100) {
                                 Interlocked.Exchange(ref _battery, battery);
+                                Interlocked.Exchange(ref _batteryStale, ExtractJsonBool(trimmed, "batteryStale") ? 1 : 0);
                                 Interlocked.Exchange(ref _batteryTicks, DateTime.UtcNow.Ticks);
                             }
                             string cid = ExtractJsonString(trimmed, "client");

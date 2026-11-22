@@ -1266,6 +1266,8 @@ export const PATTERNS = [
   [/^Đang ghi profile (.+?) xuống bàn phím…$/, 'Writing profile $1 to the keyboard…'],
   [/^Đã gửi một phần, chưa xác nhận: (.+?)$/, 'Partially sent, unconfirmed: $1'],
   [/^Pin bàn phím ([\d.,]+)% \(đầu thu 2\.4 GHz\)$/, 'Keyboard battery $1% (2.4 GHz receiver)'],
+  [/^Pin bàn phím ([\d.,]+)% · lần cuối ([\d:]+) \(bàn phím đang ngủ hoặc ngoài tầm\)$/, 'Keyboard battery $1% · last known $2 (keyboard asleep or out of range)'],
+  [/^([\d.,]+)% · lần cuối ([\d:]+)$/, '$1% · last known $2'],
   [/^(.+?) · vị trí ([\d.,]+) · RT nhấn ([\d.,]+) \/ nhả ([\d.,]+) mm$/, '$1 · position $2 · RT press $3 / release $4 mm'],
   [/^nhấn khác nhau · nhả khác nhau$/, 'press mixed · release mixed'],
   [/^([\d.,]+)% · có thể dừng bất cứ lúc nào$/, '$1% · you can stop at any time'],

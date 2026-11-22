@@ -309,3 +309,5 @@ html.has-bg .topbar{border-bottom-color:color-mix(in srgb,var(--line) 70%,transp
 .side-toggle input{width:18px;height:18px;margin:0;accent-color:var(--accent);cursor:pointer}
 .side-toggle:not([hidden])+.side-bottom{margin-top:0;padding-top:14px}
 @media(max-width:650px){.side-toggle{display:none}}
+/* Pin "lần cuối": bàn phím đang ngủ hoặc ngoài tầm, số cũ được giữ nhưng làm mờ. */
+.battery-chip[data-stale=true]{opacity:.62;border-style:dashed}

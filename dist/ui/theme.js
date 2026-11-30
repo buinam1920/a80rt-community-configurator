@@ -105,12 +105,14 @@ export const LOGO_PATH='M11.1 3h1.8l8.5 17.8H2.6ZM12 10 15.9 15.2H13.4v5.6h-2.8v
 export function faviconSvg(accent){
   return `<svg xmlns='http://www.w3.org/2000/svg' viewBox='-6 -6 36 36'><rect x='-6' y='-6' width='36' height='36' rx='9' fill='${accent}'/><path fill='${inkFor(accent)}' fill-rule='evenodd' d='${LOGO_PATH}'/></svg>`;
 }
+const isLocalBridgeHost=()=>{const host=globalThis.location?.hostname;return !host||host==='localhost'||host==='127.0.0.1'||host==='[::1]'||host==='::1';};
 let logoFor=null,nativeFor=null,nativeTimer=0;
 function syncLogo(){
   if(logoFor===settings.accent)return;
   logoFor=settings.accent;
   const href='data:image/svg+xml,'+encodeURIComponent(faviconSvg(settings.accent));
   for(const link of document.querySelectorAll('link[rel="icon"]')){link.href=href;link.removeAttribute('type');link.removeAttribute('sizes');}
+  if(!isLocalBridgeHost())return;
   // Kéo bảng chọn màu bắn nhiều sự kiện; chỉ gửi màu cuối cùng.
   clearTimeout(nativeTimer);
   nativeTimer=setTimeout(()=>{

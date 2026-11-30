@@ -567,20 +567,22 @@ async function syncHotkeyBindings(){
 presetLibrary.subscribe(()=>{renderHotkeyStatus();void syncHotkeyBindings();});
 // Cửa sổ khác của app đổi thư viện profile: nạp lại để không ghi đè bằng dữ liệu cũ.
 globalThis.addEventListener?.('storage',event=>{if(event.key===null||event.key==='a80rt-rt-presets')presetLibrary.refresh();});
+const isLocalBridgeHost=()=>{const host=globalThis.location?.hostname;return !host||host==='localhost'||host==='127.0.0.1'||host==='[::1]'||host==='::1';};
 function renderHotkeyStatus(){
   const box=$('hotkey-status');if(!box)return;
   const keys=presetLibrary.list().filter(item=>item.shortcut).map(item=>`${item.shortcut} → ${item.label}`).join(' · ')||'—';
   const text=$('hotkey-status-text'),button=$('notify-enable');
   text.textContent=hotkeyBridge?.registered?.length?`Phím tắt: ${keys}`
-    :hotkeyBridge?`Phím tắt (chỉ trong app): ${keys}`
-    :`Phím tắt (chỉ trong app): ${keys}`;
-  const canAsk=typeof Notification!=='undefined'&&Notification.permission==='default';
-  // The exe shows hotkey results in the tray (bridge reports tray:true); the browser-settings hint does not apply there.
-  if(!hotkeyBridge?.tray&&typeof Notification!=='undefined'&&Notification.permission==='denied')text.append(' ',document.createTextNode('Thông báo Windows đang bị chặn trong cài đặt trang của trình duyệt; vẫn có tiếng báo và thông báo trong app.'));// nút chữ riêng để i18n dịch được
+    :isLocalBridgeHost()?`Phím tắt (chỉ trong app): ${keys}`
+    :`Phím tắt (chỉ trong trang này): ${keys}`;
+  const browserBridge=!!hotkeyBridge&&!hotkeyBridge.tray;
+  const canAsk=browserBridge&&typeof Notification!=='undefined'&&Notification.permission==='default';
+  // The exe shows hotkey results in the tray (bridge reports tray:true); the hosted web version has no local hotkey bridge.
+  if(browserBridge&&typeof Notification!=='undefined'&&Notification.permission==='denied')text.append(' ',document.createTextNode('Thông báo Windows đang bị chặn trong cài đặt trang của trình duyệt; vẫn có tiếng báo và thông báo trong app.'));// nút chữ riêng để i18n dịch được
   button.hidden=!canAsk;box.hidden=false;
 }
 async function connectHotkeyBridge(){
-  if(typeof EventSource==='undefined'||typeof fetch==='undefined')return renderHotkeyStatus();
+  if(!isLocalBridgeHost()||typeof EventSource==='undefined'||typeof fetch==='undefined')return renderHotkeyStatus();
   try{
     const response=await fetch('./hotkeys/config',{cache:'no-store'});
     if(!response.ok)return renderHotkeyStatus();

@@ -2,9 +2,27 @@
 
 An unofficial community configurator compatible with LEOBOG A80RT keyboards. This project is not affiliated with or endorsed by LEOBOG. Product names identify compatible hardware only.
 
-**[Download for Windows](https://github.com/buinam1920/a80rt-community-configurator/releases/tag/v1.1.2)** — choose `A80RT-Configurator-1.1.2.exe` under Assets.
+**[Open web version](https://buinam1920.github.io/a80rt-community-configurator/)** — runs in Chrome, Edge, Brave, Opera, or Vivaldi over WebHID on Windows, macOS, Linux, and ChromeOS (no download).
+
+**[Download for Windows](https://github.com/buinam1920/a80rt-community-configurator/releases/tag/v1.1.2)** — choose `A80RT-Configurator-1.1.2.exe` under Assets (adds global in-game hotkeys, system tray, Start with Windows, and auto-detect without the browser device picker).
 
 ## Getting started
+
+### Web version (Windows, macOS, Linux, ChromeOS)
+
+1. Open [the web version](https://buinam1920.github.io/a80rt-community-configurator/) in a Chromium-based desktop browser (Chrome, Edge, Brave, Opera, or Vivaldi). Firefox and Safari do not support WebHID.
+2. Close the manufacturer's configuration page, click **Connect keyboard**, choose **A80RT U** (USB cable) or **A80RT U Dongle** (2.4 GHz), and read all nine configuration blocks before editing.
+3. Edit the draft, review the changes, then click **Apply**. You can also install the page as an app (PWA) from the browser address bar.
+4. Profile shortcuts work while the configurator has focus; global in-game hotkeys, tray battery, and Start with Windows require the Windows `.exe`.
+5. **Linux:** if the browser cannot open the keyboard, create `/etc/udev/rules.d/70-a80rt.rules` (numbered before systemd's `73-seat-late.rules` so `uaccess` applies) with rules scoped to the supported IDs:
+   ```text
+   SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0c45", ATTRS{idProduct}=="80a1", TAG+="uaccess"
+   SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0c45", ATTRS{idProduct}=="80a2", TAG+="uaccess"
+   SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0c45", ATTRS{idProduct}=="fefc", TAG+="uaccess"
+   ```
+   Then run `sudo udevadm control --reload-rules && sudo udevadm trigger` and reconnect the keyboard.
+
+### Windows app (`.exe`)
 
 1. Run the executable. It opens its own window using Microsoft WebView2 (see [Requirements](#requirements)); Edge or Chrome is only needed for the `--browser` fallback. Python is not required.
 2. Close the manufacturer's configuration page. In the app, connect the keyboard and read its configuration. All nine configuration blocks must be read before editing.
@@ -12,13 +30,12 @@ An unofficial community configurator compatible with LEOBOG A80RT keyboards. Thi
 4. Keep the app running (closing the window keeps it in the tray) while using global shortcuts. Defaults are **Ctrl+Alt+1 → LoL** and **Ctrl+Alt+2 → Apex**; assign your own under **Manage profiles & shortcuts** in the Rapid Trigger tab. A shortcut applies its profile automatically only when the existing draft has no changes. Otherwise, review the staged profile and click Apply.
 5. Use the system tray menu to reopen the window, toggle sound, create a desktop shortcut, or exit completely.
 
-Profiles are stored on this machine (in the app window's WebView2 storage, or in the browser for the browser version), not inside the executable. Export profile JSON files to keep separate backups. Changing the browser, origin, or clearing site data can make existing profiles unavailable.
+Profiles and themes stay on this machine (in the app window's WebView2 storage, or in the browser's storage for the web version), never uploaded to a server. Export profile JSON files to back them up or move them between the web version and the Windows app. Changing the browser, origin, or clearing site data can make existing profiles unavailable.
 
 ## Requirements
 
-- Windows 10 version 1809 or later, or Windows 11 (x64 or x86).
-- .NET Framework 4.x, included with Windows 10/11.
-- Microsoft Edge WebView2 Runtime. It is installed on most Windows 10/11 machines; if it is missing, install the Evergreen Runtime from Microsoft. Without it the exe opens Edge or Chrome instead.
+- **Web version:** Chrome, Edge, Brave, Opera, or Vivaldi on Windows, macOS, Linux (with `hidraw` udev permission for VID `0c45` and PID `80a1`/`80a2`/`fefc`), or ChromeOS.
+- **Windows `.exe`:** Windows 10 version 1809 or later, or Windows 11 (x64 or x86), .NET Framework 4.x (included with Windows), and Microsoft Edge WebView2 Runtime (falls back to Edge/Chrome if missing).
 - A80RT U on firmware 1.37, connected with a USB data cable or the A80RT U Dongle (2.4 GHz). See the compatibility notes below.
 
 ## Status and compatibility
@@ -48,7 +65,7 @@ The executable is unsigned, so Windows SmartScreen may warn on first launch. On 
 - English or Vietnamese interface (VI/EN switch in the top bar; follows the system language by default).
 - Custom appearance (palette button in the top bar): an image, animated GIF or short MP4/WebM video as the background, with darken, blur, panel opacity and position controls and a pause switch; an accent colour from presets, a colour picker or picked from the background. The logo follows the accent in the app, the browser tab, and (in the exe) the window, taskbar button and tray. Stored on this machine only; themes can be exported and imported as JSON. Nothing is sent to the keyboard.
 - Readable and keyboard-friendly: text contrast meets WCAG AA, the key map is one Tab stop with arrow-key navigation (Shift+arrow extends the selection), a sticky Apply bar shows write progress and results, deletes ask for confirmation and offer Undo, and motion follows the Windows "reduce motion" setting.
-- Global profile shortcuts with sound feedback and a result balloon from the tray icon (visible over games; the browser version uses web notifications instead). The app window sends its shortcut list to the exe (or `scripts/a80rt_local.py`), which registers them with `RegisterHotKey`.
+- Global profile shortcuts with sound feedback in the Windows `.exe` (tray balloon, visible over games) and the local Python bridge (`scripts/a80rt_local.py`, web notifications). The app window sends its shortcut list to the local bridge, which registers them with `RegisterHotKey`. On the hosted web version, shortcuts work while the configurator has focus.
 - Single-window event dispatch: the bridge selects one app window, prioritizes a connected/read session, and accepts only the first matching result for each event. Events time out after 45 seconds.
 - Installable browser app (PWA) with an offline interface cache.
 
@@ -125,7 +142,9 @@ npm start
 
 Alternatively, run `start.cmd`. It prefers the executable when available and otherwise uses Python. Open `http://localhost:8787/` in Edge/Chrome, not a file URL.
 
-To install the PWA, start the local server, open the page, and use the browser's install-app option. Its profiles share storage with the same browser/origin. The service worker uses network-first loading and a versioned offline cache of static interface files. It does not cache the hotkey bridge or manage WebHID/profile data. Open the app with the server running after source updates to receive the new interface.
+To install the PWA, open [the web version](https://buinam1920.github.io/a80rt-community-configurator/) (or `http://localhost:8787/` when serving from source) and use the browser's install-app option. Its profiles share storage with the same browser/origin. The service worker uses network-first loading and a versioned offline cache of static interface files. It does not cache the hotkey bridge or manage WebHID/profile data.
+
+GitHub Pages deployment is defined in [pages.yml](.github/workflows/pages.yml): set **Settings → Pages → Build and deployment → Source** to **GitHub Actions** (and restrict the `github-pages` environment to `main` if manual runs should deploy only from `main`). Each run stages `dist/` with `scripts/stage-pages.mjs` using the commit SHA so installed PWAs refresh their offline cache on every deploy.
 
 All 18 JavaScript modules, the entry script, and CSS use the same release token through an import map. Update package version, import map, entry/CSS tokens, snapshot metadata, and service worker VERSION together. Release-graph tests check module coverage and cycles.
 

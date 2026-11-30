@@ -259,7 +259,9 @@ export function mountCoreEditors(root,{session,capability,selectedSlots=[],onEdi
     });
     const hidden=library.hiddenCount(),restore=make('button',`Khôi phục profile cài sẵn đã xóa (${hidden})`,'preset-tool');restore.type='button';restore.id='core-preset-restore';withIcon(restore,'history');restore.hidden=!hidden;
     dlisten(restore,'click',()=>{onNavigate();try{library.restoreDefaults();clearError();presetNote.textContent='Đã khôi phục profile cài sẵn.';}catch(problem){showPresetError(problem);}});
-    presetManage.replaceChildren(make('p','Lưu trên máy này · phím tắt chạy cả trong game','editor-hint'),ioTools,pasteBox,...rows,restore);
+    const host=globalThis.location?.hostname,webHost=!!host&&host!=='localhost'&&host!=='127.0.0.1'&&host!=='[::1]'&&host!=='::1';
+    const presetHint=webHost?'Lưu trong trình duyệt này · phím tắt chỉ chạy khi trang cấu hình đang được chọn (bản Windows .exe hỗ trợ phím tắt trong game)':'Lưu trên máy này · phím tắt chạy cả trong game';
+    presetManage.replaceChildren(make('p',presetHint,'editor-hint'),ioTools,pasteBox,...rows,restore);
     if(capturing)document.getElementById?.(`core-preset-keys-${capturing}`)?.focus?.();
     if(!destroyed)syncPresetState();
   }

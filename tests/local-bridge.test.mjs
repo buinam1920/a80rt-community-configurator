@@ -110,6 +110,89 @@ test('standalone A80RT-Configurator.exe serves embedded assets and dispatches si
   assert.equal((await post('/hotkeys/result',{client:'exeWinAAAA',event:first.event,status:'verified'})).body.ignored,true);
 });
 
+// Tray battery: only the window that owns the reading may clear it or mark it stale; a fresh
+// reading from another window takes over; unknown windows are ignored.
+test('standalone exe keeps the tray battery owned by the reporting window',{skip:process.platform!=='win32'},async t=>{
+  const port7=port+6,child=spawn(exe,['--port',String(port7),'--no-hotkeys','--no-sound','--test-trigger'],{stdio:'ignore'});
+  t.after(()=>child.kill());process.once('exit',()=>child.kill());
+  const realBase=base;base=`http://127.0.0.1:${port7}`;origin=`http://localhost:${port7}`;t.after(()=>{base=realBase;origin=`http://localhost:${port}`;});
+  await waitReady();
+  const tray=async()=>{const body=JSON.parse((await request('/hotkeys/config')).body);return {battery:body.battery,stale:body.batteryStale};};
+  const a=openWindow('battWinAAAA'),b=openWindow('battWinBBBB');t.after(()=>{a.close();b.close();});
+  await Promise.all([a.opened,b.opened]);
+  assert.deepEqual(await tray(),{battery:-1,stale:false});
+  assert.deepEqual((await post('/hotkeys/state',{client:'nobodyXXXX',ready:true,battery:12})).body,{known:false});
+  assert.deepEqual(await tray(),{battery:-1,stale:false},'an unknown window cannot set the battery');
+  await post('/hotkeys/state',{client:'battWinAAAA',ready:true,battery:55,batteryStale:false});
+  assert.deepEqual(await tray(),{battery:55,stale:false});
+  await post('/hotkeys/state',{client:'battWinBBBB',ready:false,battery:-1});
+  assert.deepEqual(await tray(),{battery:55,stale:false},'a second window without a keyboard cannot wipe it');
+  await post('/hotkeys/state',{client:'battWinBBBB',ready:false,battery:20,batteryStale:true});
+  assert.deepEqual(await tray(),{battery:55,stale:false},'nor replace it with its own stale value');
+  await post('/hotkeys/state',{client:'battWinAAAA',ready:true,battery:54,batteryStale:true});
+  assert.deepEqual(await tray(),{battery:54,stale:true},'the owner marks it last known');
+  await post('/hotkeys/state',{client:'battWinBBBB',ready:true,battery:53,batteryStale:false});
+  assert.deepEqual(await tray(),{battery:53,stale:false},'a fresh reading from another window takes over');
+  await post('/hotkeys/state',{client:'battWinAAAA',ready:false,battery:-1});
+  assert.deepEqual(await tray(),{battery:53,stale:false},'the previous owner can no longer clear it');
+  await post('/hotkeys/state',{client:'battWinBBBB',ready:false,battery:-1});
+  assert.deepEqual(await tray(),{battery:-1,stale:false},'the owner clears its own reading (manual disconnect)');
+  await post('/hotkeys/state',{client:'battWinAAAA',ready:true,battery:40,batteryStale:true});
+  assert.deepEqual(await tray(),{battery:40,stale:true},'with no owner, any live window may report again');
+});
+
+// 1.1.3 re-review: POSTs can arrive out of order, and heartbeats/focus re-send an old reading.
+test('standalone exe drops out-of-order battery reports and never lets a restated older reading take over',{skip:process.platform!=='win32'},async t=>{
+  const port8=port+7,child=spawn(exe,['--port',String(port8),'--no-hotkeys','--no-sound','--test-trigger'],{stdio:'ignore'});
+  t.after(()=>child.kill());process.once('exit',()=>child.kill());
+  const realBase=base;base=`http://127.0.0.1:${port8}`;origin=`http://localhost:${port8}`;t.after(()=>{base=realBase;origin=`http://localhost:${port}`;});
+  await waitReady();
+  const tray=async()=>{const body=JSON.parse((await request('/hotkeys/config')).body);return {battery:body.battery,stale:body.batteryStale};};
+  const a=openWindow('seqWinAAAA'),b=openWindow('seqWinBBBB');t.after(()=>{a.close();b.close();});
+  await Promise.all([a.opened,b.opened]);
+  const now=Date.now();
+  await post('/hotkeys/state',{client:'seqWinAAAA',seq:2,ready:true,battery:-1,batteryAt:0});// switched to the USB cable
+  const late=await post('/hotkeys/state',{client:'seqWinAAAA',seq:1,ready:true,battery:61,batteryStale:false,batteryAt:now-5000});
+  assert.deepEqual(late.body,{known:true,ignored:true},'an older POST arriving late is dropped');
+  assert.deepEqual(await tray(),{battery:-1,stale:false},'the late receiver reading does not reclaim the tray');
+  await post('/hotkeys/state',{client:'seqWinAAAA',seq:3,ready:true,battery:70,batteryStale:false,batteryAt:now});
+  assert.deepEqual(await tray(),{battery:70,stale:false});
+  // Window B restates an older reading as not stale (heartbeat / focus): it must not take over.
+  await post('/hotkeys/state',{client:'seqWinBBBB',seq:1,ready:true,active:true,battery:35,batteryStale:false,batteryAt:now-60000});
+  assert.deepEqual(await tray(),{battery:70,stale:false},'an older reading from another window does not take over');
+  await post('/hotkeys/state',{client:'seqWinBBBB',seq:2,ready:true,battery:34,batteryStale:false,batteryAt:now+1000});
+  assert.deepEqual(await tray(),{battery:34,stale:false},'a newer reading from another window does');
+  await post('/hotkeys/state',{client:'seqWinBBBB',seq:2,ready:true,battery:-1});
+  assert.deepEqual(await tray(),{battery:34,stale:false},'a repeated sequence number is ignored too');
+});
+
+// 1.1.3 final review: the sequence of a window survives its event stream reconnecting.
+test('standalone exe keeps a window\'s highest battery sequence across an event-stream reconnect',{skip:process.platform!=='win32'},async t=>{
+  const port9=port+8,child=spawn(exe,['--port',String(port9),'--no-hotkeys','--no-sound','--test-trigger'],{stdio:'ignore'});
+  t.after(()=>child.kill());process.once('exit',()=>child.kill());
+  const realBase=base;base=`http://127.0.0.1:${port9}`;origin=`http://localhost:${port9}`;t.after(()=>{base=realBase;origin=`http://localhost:${port}`;});
+  await waitReady();
+  const tray=async()=>{const body=JSON.parse((await request('/hotkeys/config')).body);return {battery:body.battery,stale:body.batteryStale};};
+  const now=Date.now(),windows=[];t.after(()=>windows.forEach(w=>w.close()));
+  const open=async client=>{const w=openWindow(client);windows.push(w);await w.opened;return w;};
+  // Stream replaced while the old one is still open.
+  const first=await open('reconWinAAAA');
+  await post('/hotkeys/state',{client:'reconWinAAAA',seq:20,ready:true,battery:66,batteryStale:false,batteryAt:now});
+  await open('reconWinAAAA');await settle(100);
+  assert.deepEqual((await post('/hotkeys/state',{client:'reconWinAAAA',seq:19,ready:false,battery:-1})).body,{known:true,ignored:true},'a delayed older POST after the reconnect is dropped');
+  assert.deepEqual(await tray(),{battery:66,stale:false},'and cannot clear the battery');
+  // Stream closed, then reopened by the same window.
+  first.close();windows.at(-1).close();await settle(300);
+  await open('reconWinAAAA');
+  assert.deepEqual((await post('/hotkeys/state',{client:'reconWinAAAA',seq:18,ready:false,battery:-1})).body,{known:true,ignored:true},'still dropped after the stream was gone for a moment');
+  assert.deepEqual(await tray(),{battery:66,stale:false});
+  assert.deepEqual((await post('/hotkeys/state',{client:'reconWinAAAA',seq:21,ready:true,battery:65,batteryStale:false,batteryAt:now+1000})).body,{known:true},'newer POSTs still count');
+  assert.deepEqual(await tray(),{battery:65,stale:false});
+  // A new window (fresh client id) starts its own sequence at 1.
+  await open('reconWinBBBB');
+  assert.deepEqual((await post('/hotkeys/state',{client:'reconWinBBBB',seq:1,ready:false})).body,{known:true});
+});
+
 // The app window sends the user's profile shortcuts; the host replaces its list,
 // rejects other origins and malformed keys, and dispatches the new preset ids.
 async function checkBindings(t){

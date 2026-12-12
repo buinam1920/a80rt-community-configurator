@@ -820,7 +820,20 @@ export const EXACT = {
   'Các phần': 'Sections',
   'Khởi động cùng Windows': 'Start with Windows',
   'Bàn phím đang ngủ': 'Keyboard asleep',
-  'Bấm một phím để đánh thức · app tự kết nối lại sau vài giây': 'Press a key to wake it · the app reconnects within a few seconds',
+  'Bấm một phím để đánh thức · app tự thử lại khoảng vài giây một lần (lâu hơn khi cửa sổ bị ẩn)': 'Press a key to wake it · the app retries about every few seconds (longer while the window is hidden)',
+  'Dừng tự kết nối': 'Stop reconnecting',
+  'Đã dừng tự kết nối lại. Bấm Kết nối khi bàn phím đã thức.': 'Stopped reconnecting. Press Connect once the keyboard is awake.',
+  'Bản web: trước khi Áp dụng, đóng mọi nơi khác đang ghi vào bàn phím — trên Windows, macOS hay Linux: các tab hoặc cửa sổ A80RT khác, driver hãng, và trên Windows cả A80RT Configurator (.exe) ở khay hệ thống. Bản web không thấy và không khóa được các nơi đó. App đọc lại bàn phím ngay trước khi ghi và dừng nếu thấy thay đổi, nhưng một lần ghi khác chen vào đúng lúc đang gửi vẫn có thể bị ghi đè.': 'Web version: before you Apply, close everything else that writes to the keyboard, on Windows, macOS or Linux: other A80RT tabs or windows, the vendor driver, and on Windows also A80RT Configurator (.exe) in the system tray. The web version cannot see or lock them. The app reads the keyboard again just before writing and stops if it finds a change, but another write that lands exactly while it is sending can still be overwritten.',
+  'Đang kiểm tra thay đổi từ nơi khác…': 'Checking for changes made elsewhere…',
+  'Đang kiểm tra thay đổi từ nơi khác · Thông tin thiết bị…': 'Checking for changes made elsewhere · Device info…',
+  'Đang kiểm tra thay đổi từ nơi khác · Thiết lập chung…': 'Checking for changes made elsewhere · General settings…',
+  'Đang kiểm tra thay đổi từ nơi khác · Gán phím…': 'Checking for changes made elsewhere · Key bindings…',
+  'Đang kiểm tra thay đổi từ nơi khác · Thiết lập đèn…': 'Checking for changes made elsewhere · Lighting settings…',
+  'Đang kiểm tra thay đổi từ nơi khác · Màu từng phím…': 'Checking for changes made elsewhere · Per-key colors…',
+  'Đang kiểm tra thay đổi từ nơi khác · Macro…': 'Checking for changes made elsewhere · Macro…',
+  'Đang kiểm tra thay đổi từ nơi khác · Lớp Fn…': 'Checking for changes made elsewhere · Fn layer…',
+  'Đang kiểm tra thay đổi từ nơi khác · Rapid Trigger…': 'Checking for changes made elsewhere · Rapid Trigger…',
+  'Đang kiểm tra thay đổi từ nơi khác · DKS…': 'Checking for changes made elsewhere · DKS…',
   'Chạy nền trong khay khi đăng nhập Windows': 'Runs in the tray when you sign in to Windows',
   'Không ghi được cài đặt khởi động cùng Windows.': 'Could not save the Start with Windows setting.',
   'Sẽ chạy nền khi đăng nhập Windows.': 'Will run in the tray when you sign in to Windows.',
@@ -1096,7 +1109,24 @@ const fnName = text => text.endsWith(' (mặc định firmware)') ? `${EXACT[tex
 // Translate a binding label inside another sentence (exact first, then the label patterns).
 const trLabel = text => EXACT[text] ?? (/^Phím · /.test(text) ? `Key · ${EXACT[text.slice(7)] ?? text.slice(7)}` : /^Modifier · /.test(text) ? `Modifier · ${EXACT[text.slice(11)] ?? text.slice(11)}` : text);
 
+// Block names inside a message, e.g. "Màu từng phím, Thiết lập đèn".
+const blockNames = text => text.split(', ').map(name => EXACT[name] ?? name).join(', ');
+
+// "Rapid Trigger · W, DKS · mẫu 2" (rebase field labels) -> English labels.
+const fieldLabels = x => x.split(', ').map(item => { const [block, name] = item.split(' · '); return `${EXACT[block] ?? block} · ${/^mẫu (\d+)$/.test(name ?? '') ? `pattern ${name.slice(4)}` : /^vị trí (\d+)$/.test(name ?? '') ? `position ${name.slice(7)}` : name === 'danh sách' ? 'list' : EXACT[name] ?? name}`; }).join(', ');
+// A message that is itself one of the translated texts (EXACT or another pattern).
+const inner = text => { if (EXACT[text] !== undefined) return EXACT[text]; for (const [pattern, replacement] of PATTERNS) if (pattern.test(text)) return text.replace(pattern, replacement); return text; };
 export const PATTERNS = [
+  [/^(.+?) Các thay đổi bạn đã sửa vẫn được giữ; bấm Đọc cấu hình lần nữa để đưa lại\.$/, (m, x) => `${inner(x)} Your edits are still kept; press Read configuration again to re-apply them.`],
+  [/^Đã đọc lại và đưa lại (\d+) thay đổi của bạn\.(?: Trùng chỗ với thay đổi từ nơi khác nên giữ giá trị đang có trên bàn phím: (.+?)\.)? Không đưa lại được trên bản đọc mới nên giữ giá trị đang có trên bàn phím: (.+?) \((.+)\)\. Kiểm tra rồi bấm Áp dụng\.$/, (m, n, theirs, failed, error) => `Read again and re-applied your ${n} change${n === '1' ? '' : 's'}.${theirs ? ` Also changed elsewhere, so the keyboard's value was kept: ${fieldLabels(theirs)}.` : ''} Could not be re-applied on the new read, so the keyboard's value was kept: ${fieldLabels(failed)} (${error}). Check, then press Apply.`],
+  [/^Chưa chuyển được sang (.+?): cấu hình trên bàn phím đã bị đổi từ nơi khác; chưa gửi gì\. Bấm Đọc cấu hình \(app chỉ đưa lại thay đổi của profile, giữ thay đổi từ nơi khác\) rồi Áp dụng\.$/, 'Could not switch to $1: the keyboard configuration was changed elsewhere; nothing was sent. Press Read configuration (the app re-applies only the profile\'s changes and keeps the changes made elsewhere), then Apply.'],
+  [/^Chưa gửi gì: cấu hình trên bàn phím đã bị đổi từ nơi khác kể từ lần đọc \((.+?)\)\. Bản nháp vẫn giữ nguyên\. Đóng nơi đang ghi \(app \.exe ở khay, tab A80RT khác, driver hãng\) rồi bấm Đọc cấu hình: app chỉ đưa lại các thay đổi bạn đã sửa lên bản đọc mới, thay đổi từ nơi khác được giữ\.$/, (m, x) => `Nothing was sent: the keyboard configuration was changed elsewhere since it was read (${blockNames(x)}). Your draft is kept. Close whatever else is writing (the tray .exe, another A80RT tab, the vendor driver), then press Read configuration: the app re-applies only the fields you changed onto the new read and keeps the changes made elsewhere.`],
+  [/^Đã gửi nhưng bàn phím vừa bị ghi từ nơi khác trong lúc áp dụng \((.+?)\); chưa xác nhận được\. Đóng nơi đang ghi rồi bấm Đọc cấu hình trước khi chỉnh tiếp\.$/, (m, x) => `Sent, but the keyboard was written from elsewhere during Apply (${blockNames(x)}); not confirmed. Close the other writer, then press Read configuration before editing further.`],
+  [/^Đã đọc lại và đưa lại (\d+) thay đổi của bạn; thay đổi từ nơi khác được giữ\. Kiểm tra rồi bấm Áp dụng\.$/, (m, n) => `Read again and re-applied your ${n} change${n === '1' ? '' : 's'}; changes made elsewhere are kept. Check, then press Apply.`],
+  [/^Đã đọc lại và đưa lại (\d+) thay đổi của bạn\. Trùng chỗ với thay đổi từ nơi khác nên giữ giá trị đang có trên bàn phím: (.+)\. Kiểm tra rồi bấm Áp dụng\.$/, (m, n, x) => `Read again and re-applied your ${n} change${n === '1' ? '' : 's'}. Also changed elsewhere, so the keyboard's value was kept: ${x.split(', ').map(item => { const [block, name] = item.split(' · '); return `${EXACT[block] ?? block} · ${/^mẫu (\d+)$/.test(name ?? '') ? `pattern ${name.slice(4)}` : /^vị trí (\d+)$/.test(name ?? '') ? `position ${name.slice(7)}` : name === 'danh sách' ? 'list' : EXACT[name] ?? name}`; }).join(', ')}. Check, then press Apply.`],
+  [/^Đã đọc lại nhưng chưa đưa lại được thay đổi của bạn: (.+)\. Hãy chỉnh lại trên bản đọc mới\.$/, 'Read again, but your changes could not be re-applied: $1. Make them again on the new read.'],
+  [/^Đã đọc lại nhưng chưa đưa lại được thay đổi của bạn: (.+)\.$/, 'Read again, but your changes could not be re-applied yet: $1.'],
+  [/^Chưa đọc được cấu hình sau ([\d.,]+) lần tự thử\. Bấm Đọc cấu hình để thử lại\.$/, 'The configuration could not be read after $1 automatic tries. Press Read configuration to try again.'],
   [/^(\d+) thay đổi so với bản nháp hiện tại$/, (m, n) => `${n} change${n === '1' ? '' : 's'} compared with the current draft`],
   [/^Bỏ qua (\d+) trường chưa được hỗ trợ cho model này; giữ giá trị hiện tại:$/, (m, n) => `Skipped ${n} field${n === '1' ? '' : 's'} not supported on this model; current values kept:`],
   [/^(.+?): Một lần ghi HID bị kẹt chưa hủy được\. Ngắt kết nối rồi kết nối lại bàn phím trước khi đọc hoặc ghi tiếp\.$/, (m, prefix) => `${EXACT[prefix] ?? EXACT[Object.keys(EXACT).find(key => key.startsWith(prefix + ': '))]?.split(': ')[0] ?? prefix}: A stuck HID write could not be cancelled. Disconnect and reconnect the keyboard before reading or writing again.`],

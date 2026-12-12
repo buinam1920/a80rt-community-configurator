@@ -21,9 +21,19 @@
     });
   }
 
+  // Opaque per-device id (the app keys the saved battery by it): a 64-bit hash of the Windows
+  // device path, so two receivers of the same model differ without exposing the path itself.
+  const opaqueId=text=>{
+    let h1=0xdeadbeef,h2=0x41c6ce57;
+    for(let i=0;i<text.length;i++){const c=text.charCodeAt(i);h1=Math.imul(h1^c,2654435761);h2=Math.imul(h2^c,1597334677);}
+    h1=Math.imul(h1^(h1>>>16),2246822507)^Math.imul(h2^(h2>>>13),3266489909);
+    h2=Math.imul(h2^(h2>>>16),2246822507)^Math.imul(h1^(h1>>>13),3266489909);
+    return (h2>>>0).toString(16).padStart(8,'0')+(h1>>>0).toString(16).padStart(8,'0');
+  };
   class NativeHIDDevice extends EventTarget{
     constructor(info){
       super();this._path=info.path;this.oninputreport=null;this._opened=false;
+      this.nativeId=opaqueId(String(info.path||'').toLowerCase());
       this.vendorId=info.vendorId;this.productId=info.productId;this.productName=info.productName||'';
       this.collections=info.collections||[];
     }

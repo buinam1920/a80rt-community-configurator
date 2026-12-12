@@ -62,3 +62,12 @@ test('connect and disconnect events carry the device object the app compares aga
   assert.equal(seen[0][0],'disconnect');assert.equal(seen[0][1],device);assert.equal(device.opened,false);
   host({kind:'connect',device:dongle});assert.deepEqual(seen[1],['connect','A80RT U Dongle']);
 });
+
+test('each native device carries an opaque per-device id derived from, but not revealing, its path',async()=>{
+  const {hid,reply}=page();
+  const listing=hid.getDevices();await tick();reply([dongle,other,{...dongle,path:dongle.path.toUpperCase()}]);
+  const [a,b,c]=await listing;
+  assert.match(a.nativeId,/^[0-9a-f]{16}$/);assert.notEqual(a.nativeId,b.nativeId,'two receivers of the same model differ');
+  assert.equal(c.nativeId,a.nativeId,'Windows paths compare without case');
+  assert.ok(!a.nativeId.includes('vid_')&&!a.nativeId.includes('hid'),'the id does not carry the device path');
+});

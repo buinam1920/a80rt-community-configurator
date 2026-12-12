@@ -471,3 +471,417 @@ test('verified macro readback rebases allocation ownership from actual reserved 
   assert.equal(session.draft.macro[402],93);assert.equal(session.draft.macro[900],211);
  }finally{await transport.close();}
 });
+
+// ---------- 1.1.3: overwrite guard (verifyBaseline) ----------
+const writeFrames=device=>device.sent.filter(packet=>(packet[1]>=0x21&&packet[1]<=0x28)||packet[1]===0);
+test('verifyBaseline re-reads exactly the blocks about to be written, before any write frame, then applies normally',async()=>{
+  const {device,transport,session}=await setup();const phases=[];
+  try{
+    session.edit('colors',[rgb]);
+    const result=await session.apply(transport,{verifyBaseline:true,onProgress:event=>phases.push(event.phase)});
+    assert.equal(result.status,'verified',result.error);
+    const firstWrite=device.sent.findIndex(packet=>packet[1]===0x24);
+    assert.ok(firstWrite>0,'writes happened');
+    assert.ok(device.sent.slice(0,firstWrite).every(packet=>packet[0]===0xaa&&packet[1]===0x14),'only the colors read command precedes the write');
+    assert.equal(device.sent.slice(0,firstWrite).length,Math.ceil(512/24),'the whole colors block was re-read');
+    assert.equal(phases[0],'preflight');assert.ok(phases.indexOf('write')>phases.lastIndexOf('preflight'));
+  }finally{await transport.close();}
+});
+
+test('verifyBaseline stops before any write frame when another client changed a block to be written, keeping the draft and the session',async()=>{
+  const {device,transport,session}=await setup();
+  try{
+    session.edit('colors',[rgb]);session.edit('lighting',[{field:'red',value:9}]);
+    const epoch=transport.getState().writeEpoch,draft=session.draft;
+    device.blocks.colors[92*4+1]^=0x55;// another app recoloured key 92 after our read
+    const result=await session.apply(transport,{verifyBaseline:true});
+    assert.equal(result.status,'failed');assert.deepEqual(result.conflicts,['colors']);
+    assert.match(result.error,/changed outside this session.*nothing was sent/i);
+    assert.deepEqual(writeFrames(device),[],'no write or control frame');
+    assert.ok(device.sent.every(packet=>packet[1]===0x13||packet[1]===0x14),'only read commands of the changed blocks');
+    assert.deepEqual(result.writtenBlocks,[]);assert.equal(transport.getState().writeEpoch,epoch);
+    assert.equal(session.invalidated,false,'nothing written, so the session stays editable');
+    assert.deepEqual(session.draft,draft);assert.equal(session.diff().length,2);
+    assert.equal(device.blocks.colors[92*4+1],data.blocks.colors[92*4+1]^0x55,'the other change survives');
+  }finally{await transport.close();}
+});
+
+test('verifyBaseline ignores changes in blocks this draft does not write',async()=>{
+  const {device,transport,session}=await setup();
+  try{
+    session.edit('colors',[rgb]);device.blocks.lighting[2]^=1;
+    const result=await session.apply(transport,{verifyBaseline:true});
+    assert.equal(result.status,'verified',result.error);
+    assert.equal(device.sent.filter(packet=>packet[1]===0x13||packet[1]===0x23).length,0,'lighting neither re-read nor written');
+  }finally{await transport.close();}
+});
+
+test('a failed or cancelled baseline re-read sends no write frame and keeps the draft',async()=>{
+  const {device,transport,session}=await setup();
+  try{
+    session.edit('colors',[rgb]);device.silent=true;
+    const abort=new AbortController(),pending=session.apply(transport,{verifyBaseline:true,signal:abort.signal});
+    await tick();abort.abort();const result=await pending;
+    assert.equal(result.status,'failed');assert.deepEqual(writeFrames(device),[]);assert.equal(session.invalidated,false);assert.equal(session.diff().length,1);
+    device.silent=false;device.sent=[];
+    device.beforeSend=packet=>{if(packet[1]===0x14)throw new Error('OS read failure');};
+    const failed=await session.apply(transport,{verifyBaseline:true});
+    assert.equal(failed.status,'failed');assert.match(failed.error,/OS read failure/);assert.deepEqual(writeFrames(device),[]);
+    device.beforeSend=null;assert.equal((await session.apply(transport,{verifyBaseline:true})).status,'verified');
+  }finally{await transport.close();}
+});
+
+// ---------- 1.1.3 re-review: conflict recovery, full read-back, dependent blocks ----------
+const key92=92*4;
+test('conflict recovery re-applies only the user\'s edits onto a fresh read: another key\'s external colour survives',async()=>{
+  const {ConfigSession,readSnapshot}=api(),{device,transport,session}=await setup();
+  try{
+    session.edit('colors',[rgb]);
+    device.blocks.colors.set([7,8,9],key92+1);// another app recolours key 92 after our read
+    const blocked=await session.apply(transport,{verifyBaseline:true});
+    assert.deepEqual(blocked.conflicts,['colors']);assert.deepEqual(writeFrames(device),[]);
+    const pending=session.pendingEdits();
+    assert.deepEqual(pending.groups,{colors:[rgb]},'only the edited field travels, not a copy of the whole draft');
+    const fresh=new ConfigSession(await readSnapshot(transport,capability),capability);
+    const outcome=fresh.rebase(pending);
+    assert.deepEqual(outcome,{applied:[{block:'colors',path:'records[34].rgb'}],conflicts:[]});
+    assert.deepEqual(Array.from(fresh.draft.colors.slice(key92+1,key92+4)),[7,8,9],'the external colour is in the new draft');
+    const result=await fresh.apply(transport,{verifyBaseline:true});
+    assert.equal(result.status,'verified',result.error);
+    assert.deepEqual(Array.from(device.blocks.colors.slice(key92+1,key92+4)),[7,8,9],'and still on the keyboard after Apply');
+    assert.deepEqual(Array.from(device.blocks.colors.slice(137,140)),[27,83,191],'the user\'s key was written');
+  }finally{await transport.close();}
+});
+
+test('a field changed both here and elsewhere is reported as a conflict and keeps the keyboard\'s value; other edits still re-apply',async()=>{
+  const {ConfigSession,readSnapshot}=api(),{device,transport,session}=await setup();
+  try{
+    const other={slot:35,field:'rgb',value:{red:1,green:2,blue:3}};
+    session.edit('colors',[rgb,other]);
+    device.blocks.colors[137]^=0x40;const theirs=device.blocks.colors.slice(136,140);// same key, same field
+    assert.deepEqual((await session.apply(transport,{verifyBaseline:true})).conflicts,['colors']);
+    const fresh=new ConfigSession(await readSnapshot(transport,capability),capability),outcome=fresh.rebase(session.pendingEdits());
+    assert.deepEqual(outcome.conflicts,[{block:'colors',path:'records[34].rgb'}]);
+    assert.deepEqual(outcome.applied,[{block:'colors',path:'records[35].rgb'}]);
+    assert.deepEqual(fresh.draft.colors.slice(136,140),theirs,'the other client\'s value for the shared field is kept');
+    assert.equal(fresh.diff().length,1);
+  }finally{await transport.close();}
+});
+
+test('the old profile route is no longer the documented recovery: a whole-draft profile would revert the external key',async()=>{
+  const {ConfigSession,readSnapshot}=api(),{createProfile,loadProfile}=await import('../dist/config/profiles.js');
+  const {device,transport,session}=await setup({cleanAdvanced:true});
+  try{
+    session.edit('colors',[rgb]);device.blocks.colors.set([7,8,9],key92+1);
+    const profile=createProfile(session,'whole draft'),fresh=new ConfigSession(await readSnapshot(transport,capability),capability);
+    loadProfile(profile,fresh);
+    assert.ok(fresh.diff().some(change=>change.path==='records[92].rgb'),'a profile is a whole configuration: it would revert key 92');
+    const copy=[fs.readFileSync(new URL('../dist/app.js',import.meta.url),'utf8'),fs.readFileSync(new URL('../docs/release-1.1.3.md',import.meta.url),'utf8')];
+    for(const text of copy)assert.doesNotMatch(text,/lưu bản nháp thành hồ sơ|Save the draft as a profile/i,'conflict recovery no longer sends users through a profile');
+  }finally{await transport.close();}
+});
+
+test('read-back with the overwrite guard checks the whole written block: a write landing during Apply is not reported as verified',async()=>{
+  const {device,transport,session}=await setup();
+  try{
+    session.edit('colors',[rgb]);
+    // Another client writes key 92 right after our colors frames (before our read-back).
+    device.beforeSend=packet=>{if(packet[1]===0)device.blocks.colors[key92+1]^=0x11;};
+    const result=await session.apply(transport,{verifyBaseline:true});
+    assert.equal(result.status,'unconfirmed');assert.deepEqual(result.externalChanges,['colors']);
+    assert.match(result.error,/differs outside this draft.*another app/);
+    assert.equal(session.invalidated,true,'a full read is required before the next Apply');
+  }finally{await transport.close();}
+  const plain=await setup();
+  try{
+    plain.session.edit('colors',[rgb]);plain.device.beforeSend=packet=>{if(packet[1]===0)plain.device.blocks.colors[key92+1]^=0x11;};
+    assert.equal((await plain.session.apply(plain.transport)).status,'verified','direct callers without the guard keep field-only verification');
+  }finally{await plain.transport.close();}
+});
+
+test('deleting a macro re-reads the key layers first: a key bound to that macro elsewhere stops the Apply',async()=>{
+  const {ConfigSession,readSnapshot}=api(),{device,transport,session}=await setup({cleanAdvanced:true});
+  try{
+    session.edit('macro',[{field:'macros',value:[{events:[{device:'keyboard',action:'down',code:4,delayMs:20}]}]}]);
+    assert.equal((await session.apply(transport)).status,'verified');
+    const current=new ConfigSession(await readSnapshot(transport,capability),capability);device.sent=[];
+    current.edit('macro',[{field:'macros',value:[]}]);
+    device.blocks.keymap.set([6,0,0,1],50*4);// the tray exe binds a key to macro 0 meanwhile
+    const result=await current.apply(transport,{verifyBaseline:true});
+    assert.equal(result.status,'failed');assert.deepEqual(result.conflicts,['keymap']);
+    assert.deepEqual(writeFrames(device),[],'macro not deleted: no write frame');
+    assert.ok(device.sent.some(packet=>packet[1]===capability.blocks.keymap.command)&&device.sent.some(packet=>packet[1]===capability.blocks.fn.command),'key and Fn layers re-read');
+    assert.ok(!device.sent.some(packet=>packet[1]===0x26),'Fn is never written');
+    device.blocks.keymap.fill(0,50*4,50*4+4);device.sent=[];
+    assert.equal((await current.apply(transport,{verifyBaseline:true})).status,'verified','unchanged dependents: the delete goes through');
+  }finally{await transport.close();}
+});
+
+test('a DKS key re-reads switch ids only: another app\'s actuation change passes, a switch change stops the Apply',async()=>{
+  const {device,transport,session}=await setup({cleanAdvanced:true});
+  try{
+    session.advanced({type:'dks',slots:[34],index:1,pattern:{thresholds:[10,20,20,10],keys:[4,5,6,7],actions:[1,2,4,8]}});
+    device.blocks.rt[40*8+2]^=1;// actuation of another key
+    const ok=await session.apply(transport,{verifyBaseline:true});
+    assert.equal(ok.status,'verified',ok.error);
+    assert.ok(device.sent.some(packet=>packet[1]===capability.blocks.rt.command),'switch ids were checked');
+  }finally{await transport.close();}
+  const second=await setup({cleanAdvanced:true});
+  try{
+    second.session.advanced({type:'dks',slots:[34],index:1,pattern:{thresholds:[10,20,20,10],keys:[4,5,6,7],actions:[1,2,4,8]}});
+    const ids=capability.limits.switchIds,other=ids.find(id=>id!==second.device.blocks.rt[34*8]);
+    second.device.blocks.rt[34*8]=other;
+    const blocked=await second.session.apply(second.transport,{verifyBaseline:true});
+    assert.deepEqual(blocked.conflicts,['rt']);assert.deepEqual(writeFrames(second.device),[]);
+  }finally{await second.transport.close();}
+});
+
+// ---------- 1.1.3 final review: rebase must not retarget, drop or orphan the user's edits ----------
+const {decodeMacros}=await import('../dist/config/macros.js');
+const {patchPattern}=await import('../dist/config/advanced.js');
+const event=code=>({device:'keyboard',action:'down',code,delayMs:20});
+const keyBytes=(blocks,id,slot)=>Array.from(blocks[id].slice(slot*4,slot*4+4));
+async function withMacro(codes=[4]){
+  const {ConfigSession,readSnapshot}=api(),ctx=await setup({cleanAdvanced:true});
+  ctx.session.edit('macro',[{field:'macros',value:codes.map(code=>({events:[event(code)]}))}]);
+  assert.equal((await ctx.session.apply(ctx.transport)).status,'verified');
+  ctx.device.sent=[];return {...ctx,current:new ConfigSession(await readSnapshot(ctx.transport,capability),capability)};
+}
+test('rebase keeps the keyboard\'s binding when the macro the user assigned was changed elsewhere (same index, new content)',async()=>{
+  const {ConfigSession,readSnapshot}=api(),{device,transport,current}=await withMacro([4]);
+  try{
+    current.advanced({type:'macro',slots:[34],index:0,mode:0,repeat:1});current.edit('colors',[{slot:35,field:'rgb',value:{red:1,green:2,blue:3}}]);
+    const pointer=new DataView(device.blocks.macro.buffer).getUint32(0,true);device.blocks.macro[pointer+6]=5;// macro 0 now sends code 5
+    const blocked=await current.apply(transport,{verifyBaseline:true});
+    assert.ok(blocked.conflicts.includes('macro'),'the referenced macro was re-read');assert.deepEqual(writeFrames(device),[]);
+    const fresh=new ConfigSession(await readSnapshot(transport,capability),capability),outcome=fresh.rebase(current.pendingEdits());
+    assert.deepEqual(outcome.conflicts,[{block:'keymap',path:'records[34].binding'}],'the binding to the changed macro is a conflict');
+    assert.deepEqual(outcome.applied,[{block:'colors',path:'records[35].rgb'}],'unrelated edits still re-apply');
+    assert.deepEqual(keyBytes(fresh.draft,'keymap',34),[0,0,0,0],'W keeps the keyboard\'s binding');
+    assert.equal((await fresh.apply(transport,{verifyBaseline:true})).status,'verified');
+    assert.deepEqual(keyBytes(device.blocks,'keymap',34),[0,0,0,0],'W was never bound to the modified macro');
+    assert.equal(decodeMacros(device.blocks.macro,capability)[0].events[0].code,5,'the other client\'s macro survives');
+  }finally{await transport.close();}
+});
+test('rebase keeps the keyboard\'s binding when the DKS pattern the user assigned was changed elsewhere at the same index',async()=>{
+  const {ConfigSession,readSnapshot}=api(),{device,transport}=await setup({cleanAdvanced:true});
+  try{
+    const pattern={thresholds:[10,20,20,10],keys:[4,5,6,7],actions:[1,2,4,8]};
+    device.blocks.dks.set(patchPattern(device.blocks.dks,1,pattern,capability));// unbound pattern 1 already on the keyboard
+    const current=new ConfigSession(await readSnapshot(transport,capability),capability);device.sent=[];
+    current.advanced({type:'dks',slots:[34],index:1,pattern});
+    assert.equal(current.pendingEdits().groups.dks,undefined,'the unchanged pattern itself is not a pending edit');
+    device.blocks.dks[16+5]=9;// another app: pattern 1 key code 4 -> 9
+    assert.ok((await current.apply(transport,{verifyBaseline:true})).conflicts.includes('dks'));assert.deepEqual(writeFrames(device),[]);
+    const fresh=new ConfigSession(await readSnapshot(transport,capability),capability),outcome=fresh.rebase(current.pendingEdits());
+    assert.deepEqual(outcome,{applied:[],conflicts:[{block:'keymap',path:'records[34].binding'}]});
+    assert.deepEqual(keyBytes(fresh.draft,'keymap',34),[0,0,0,0]);assert.equal(fresh.diff().length,0,'nothing would be written');
+  }finally{await transport.close();}
+});
+test('a macro created and edited again in one draft re-applies on rebase together with other edits (no intermediate sourceIndex)',async()=>{
+  const {ConfigSession,readSnapshot}=api(),{device,transport,session}=await setup({cleanAdvanced:true});
+  try{
+    session.edit('macro',[{field:'macros',value:[{events:[event(4)]}]}]);
+    const draft=decodeMacros(session.draft.macro,capability).map(m=>({sourceIndex:m.sourceIndex,events:m.events.map(({flags,...e})=>e)}));
+    draft[0].events.push(event(5));session.edit('macro',[{field:'macros',value:draft}]);
+    session.edit('colors',[rgb]);
+    device.blocks.colors.set([7,8,9],key92+1);
+    assert.deepEqual((await session.apply(transport,{verifyBaseline:true})).conflicts,['colors']);
+    const pending=session.pendingEdits();
+    assert.equal(Object.hasOwn(pending.groups.macro[0].value[0],'sourceIndex'),false,'a macro created in this draft names no read macro');
+    const fresh=new ConfigSession(await readSnapshot(transport,capability),capability),outcome=fresh.rebase(pending);
+    assert.equal(outcome.error,undefined,outcome.error);
+    assert.deepEqual(outcome.applied.map(c=>`${c.block}:${c.path}`).sort(),['colors:records[34].rgb','macro:fields.macros']);
+    assert.equal((await fresh.apply(transport,{verifyBaseline:true})).status,'verified');
+    assert.deepEqual(decodeMacros(device.blocks.macro,capability)[0].events.map(e=>e.code),[4,5],'the second edit of the new macro reached the keyboard');
+    assert.deepEqual(Array.from(device.blocks.colors.slice(key92+1,key92+4)),[7,8,9]);
+  }finally{await transport.close();}
+});
+test('chained macro edits store read-relative sourceIndex: deleting macro 0 then editing the old macro 1 names read macro 1',async()=>{
+  const {transport,current}=await withMacro([4,6]);
+  try{
+    current.edit('macro',[{field:'macros',value:[{sourceIndex:1,events:[event(6)]}]}]);
+    current.edit('macro',[{field:'macros',value:[{sourceIndex:0,events:[event(6),event(7)]}]}]);
+    assert.equal(current.pendingEdits().groups.macro[0].value[0].sourceIndex,1);
+    const point=current.checkpoint();current.revert();current.restore(point);
+    assert.equal(current.pendingEdits().groups.macro[0].value[0].sourceIndex,1,'restore keeps the mapping');
+  }finally{await transport.close();}
+});
+test('one edit that no longer fits the fresh read does not discard the user\'s other re-applied edits',async()=>{
+  const {ConfigSession,readSnapshot}=api(),{device,transport}=await setup();
+  try{
+    device.blocks.rt[34*8]=1;// 3.4 mm switch
+    const current=new ConfigSession(await readSnapshot(transport,capability),capability);device.sent=[];
+    current.edit('rt',[{slot:34,field:'actuationMm',value:3.4}]);current.edit('colors',[rgb]);
+    device.blocks.rt[34*8]=2;// another app swaps in a 3.3 mm switch
+    assert.ok((await current.apply(transport,{verifyBaseline:true})).conflicts.includes('rt'));
+    const fresh=new ConfigSession(await readSnapshot(transport,capability),capability),outcome=fresh.rebase(current.pendingEdits());
+    assert.deepEqual(outcome.applied,[{block:'colors',path:'records[34].rgb'}],'the valid colour edit survives');
+    assert.deepEqual(outcome.failed,[{block:'rt',path:'records[34].actuationMm'}]);assert.match(outcome.error,/travel/);
+    assert.equal(fresh.draft.rt[34*8],2,'the other app\'s switch is kept');
+  }finally{await transport.close();}
+});
+test('a skipped macro deletion also skips its key repairs: W stays bound to the macro instead of becoming empty',async()=>{
+  const {ConfigSession,readSnapshot}=api(),{device,transport,current:first}=await withMacro([4]);
+  try{
+    first.advanced({type:'macro',slots:[34],index:0,mode:0,repeat:1});assert.equal((await first.apply(transport)).status,'verified');
+    const current=new ConfigSession(await readSnapshot(transport,capability),capability);device.sent=[];
+    current.transaction({macro:[{field:'macros',value:[]}],keymap:[{slot:34,field:'binding',value:{type:'empty'}}]});
+    current.edit('colors',[{slot:35,field:'rgb',value:{red:1,green:2,blue:3}}]);
+    assert.deepEqual(current.pendingEdits().macroRepairs,['keymap:34']);
+    device.blocks.keymap.set([6,0,0,1],50*4);// another app binds a key to macro 0
+    assert.deepEqual((await current.apply(transport,{verifyBaseline:true})).conflicts,['keymap']);
+    const fresh=new ConfigSession(await readSnapshot(transport,capability),capability),outcome=fresh.rebase(current.pendingEdits());
+    assert.deepEqual(outcome.conflicts.map(c=>`${c.block}:${c.path}`).sort(),['keymap:records[34].binding','macro:fields.macros']);
+    assert.deepEqual(outcome.applied,[{block:'colors',path:'records[35].rgb'}]);
+    assert.deepEqual(keyBytes(fresh.draft,'keymap',34),[6,0,0,1],'W still runs macro 0, which still exists');
+    assert.equal(decodeMacros(fresh.draft.macro,capability).length,1);
+    assert.equal((await fresh.apply(transport,{verifyBaseline:true})).status,'verified');
+    assert.deepEqual(keyBytes(device.blocks,'keymap',34),[6,0,0,1]);
+  }finally{await transport.close();}
+});
+test('a key rebound by hand after a macro repair is no longer tied to the macro deletion and still re-applies',async()=>{
+  const {ConfigSession,readSnapshot}=api(),{device,transport,current:first}=await withMacro([4]);
+  try{
+    first.advanced({type:'macro',slots:[34],index:0,mode:0,repeat:1});assert.equal((await first.apply(transport)).status,'verified');
+    const current=new ConfigSession(await readSnapshot(transport,capability),capability);device.sent=[];
+    current.transaction({macro:[{field:'macros',value:[]}],keymap:[{slot:34,field:'binding',value:{type:'empty'}}]});
+    current.edit('keymap',[{slot:34,field:'binding',value:{type:'keyboard',usage:4,modifier:0}}]);
+    assert.deepEqual(current.pendingEdits().macroRepairs,[],'W is now the user\'s own choice');
+    device.blocks.keymap.set([6,0,0,1],50*4);
+    assert.deepEqual((await current.apply(transport,{verifyBaseline:true})).conflicts,['keymap']);
+    const fresh=new ConfigSession(await readSnapshot(transport,capability),capability),outcome=fresh.rebase(current.pendingEdits());
+    assert.deepEqual(outcome.conflicts,[{block:'macro',path:'fields.macros'}]);
+    assert.deepEqual(outcome.applied,[{block:'keymap',path:'records[34].binding'}]);
+    assert.deepEqual(keyBytes(fresh.draft,'keymap',34),[2,0,4,0]);
+  }finally{await transport.close();}
+});
+
+// ---------- 1.1.3 sign-off: last rebase edge cases ----------
+const dksPattern=(keys=[4,5,6,7])=>({thresholds:[10,20,20,10],keys,actions:[1,2,4,8]});
+test('rebase: another key bound elsewhere to the same, unchanged DKS pattern makes the user\'s binding a conflict (one owner per pattern)',async()=>{
+  const {ConfigSession,readSnapshot}=api(),{device,transport}=await setup({cleanAdvanced:true});
+  try{
+    device.blocks.dks.set(patchPattern(device.blocks.dks,1,dksPattern(),capability));
+    const current=new ConfigSession(await readSnapshot(transport,capability),capability);device.sent=[];
+    current.advanced({type:'dks',slots:[34],index:1,pattern:dksPattern()});current.edit('colors',[rgb]);
+    assert.equal(current.pendingEdits().groups.dks,undefined,'pattern 1 content itself is unchanged');
+    device.blocks.keymap.set([8,1,0,0],50*4);// another tab binds S to pattern 1
+    assert.ok((await current.apply(transport,{verifyBaseline:true})).conflicts.includes('keymap'));assert.deepEqual(writeFrames(device),[]);
+    const fresh=new ConfigSession(await readSnapshot(transport,capability),capability),outcome=fresh.rebase(current.pendingEdits());
+    assert.deepEqual(outcome.conflicts,[{block:'keymap',path:'records[34].binding'}]);
+    assert.deepEqual(outcome.applied,[{block:'colors',path:'records[34].rgb'}]);
+    assert.deepEqual(keyBytes(fresh.draft,'keymap',34),[0,0,0,0],'W is not made a second owner of pattern 1');
+    assert.deepEqual(keyBytes(fresh.draft,'keymap',50),[8,1,0,0]);
+  }finally{await transport.close();}
+});
+test('rebase: another tab binding a different DKS pattern does not skip the user\'s pattern edit or its key',async()=>{
+  const {ConfigSession,readSnapshot}=api(),{device,transport}=await setup({cleanAdvanced:true});
+  try{
+    const current=new ConfigSession(await readSnapshot(transport,capability),capability);device.sent=[];
+    current.advanced({type:'dks',slots:[34],index:1,pattern:dksPattern()});
+    device.blocks.dks.set(patchPattern(device.blocks.dks,2,dksPattern([8,9,10,11]),capability));device.blocks.keymap.set([8,2,0,0],50*4);
+    assert.ok((await current.apply(transport,{verifyBaseline:true})).conflicts.length);assert.deepEqual(writeFrames(device),[]);
+    const fresh=new ConfigSession(await readSnapshot(transport,capability),capability),outcome=fresh.rebase(current.pendingEdits());
+    assert.deepEqual(outcome.conflicts,[]);assert.equal(outcome.error,undefined,outcome.error);
+    assert.deepEqual(outcome.applied.map(c=>`${c.block}:${c.path}`).sort(),['dks:records[1].pattern','keymap:records[34].binding']);
+    assert.equal((await fresh.apply(transport,{verifyBaseline:true})).status,'verified');
+    assert.deepEqual(keyBytes(device.blocks,'keymap',34),[8,1,0,0]);assert.deepEqual(keyBytes(device.blocks,'keymap',50),[8,2,0,0],'the other tab\'s pattern 2 key survives');
+  }finally{await transport.close();}
+});
+test('rebase fallback clears both keys of an RS pair together when an unrelated edit fails',async()=>{
+  const {ConfigSession,readSnapshot}=api(),{device,transport,session}=await setup({cleanAdvanced:true});
+  try{
+    session.advanced({type:'rs',slots:[34,35]});assert.equal((await session.apply(transport)).status,'verified');
+    device.blocks.rt[33*8]=1;device.blocks.rt[34*8]=1;device.blocks.rt[50*8]=1;// 3.4 mm switches on Q, W, S
+    const current=new ConfigSession(await readSnapshot(transport,capability),capability);device.sent=[];
+    current.edit('keymap',[34,35].map(slot=>({slot,field:'binding',value:{type:'empty'}})));
+    current.edit('rt',[{slot:33,field:'actuationMm',value:3.4}]);
+    device.blocks.rt[33*8]=2;// another app swaps in a 3.3 mm switch: the RT edit no longer fits
+    assert.ok((await current.apply(transport,{verifyBaseline:true})).conflicts.includes('rt'));
+    const fresh=new ConfigSession(await readSnapshot(transport,capability),capability),outcome=fresh.rebase(current.pendingEdits());
+    assert.deepEqual(outcome.failed,[{block:'rt',path:'records[33].actuationMm'}]);assert.match(outcome.error,/travel/);
+    assert.deepEqual(outcome.applied.map(c=>c.path).sort(),['records[34].binding','records[35].binding'],'the pair clear re-applies as one unit');
+    assert.deepEqual([keyBytes(fresh.draft,'keymap',34),keyBytes(fresh.draft,'keymap',35)],[[0,0,0,0],[0,0,0,0]]);
+  }finally{await transport.close();}
+});
+test('rebase fallback: S fails to move DKS pattern 1 -> 2, so W cannot also take pattern 1 (one owner per pattern)',async()=>{
+  const {ConfigSession,readSnapshot}=api(),{device,transport}=await setup({cleanAdvanced:true});
+  const owners=(blocks,index)=>[34,50].filter(slot=>blocks.keymap[slot*4]===8&&blocks.keymap[slot*4+1]===index);
+  try{
+    assert.ok(capability.slots.includes(50));
+    device.blocks.rt[50*8]=1;// 3.4 mm switch on S
+    device.blocks.dks.set(patchPattern(device.blocks.dks,1,dksPattern(),capability));device.blocks.keymap.set([8,1,0,0],50*4);// S owns pattern 1
+    const current=new ConfigSession(await readSnapshot(transport,capability),capability);device.sent=[];
+    current.advanced({type:'dks',slots:[50],index:2,pattern:{thresholds:[10,34,34,10],keys:[8,9,10,11],actions:[1,2,4,8]}});// S: 1 -> 2 (needs 3.4 mm)
+    current.advanced({type:'dks',slots:[34],index:1,pattern:dksPattern()});// W takes the pattern S left
+    assert.deepEqual(owners(current.draft,1),[34]);assert.deepEqual(owners(current.draft,2),[50]);
+    device.blocks.rt[50*8]=2;// another app swaps in a 3.3 mm switch on S: pattern 2 no longer fits
+    assert.ok((await current.apply(transport,{verifyBaseline:true})).conflicts.includes('rt'));assert.deepEqual(writeFrames(device),[]);
+    const fresh=new ConfigSession(await readSnapshot(transport,capability),capability),outcome=fresh.rebase(current.pendingEdits());
+    assert.deepEqual(outcome.conflicts,[]);
+    assert.deepEqual(outcome.failed.map(c=>`${c.block}:${c.path}`).sort(),['dks:records[2].pattern','keymap:records[34].binding','keymap:records[50].binding']);
+    assert.match(outcome.error,/DKS pattern 1 already used by another key reference|travel/);
+    assert.deepEqual(outcome.applied,[]);
+    assert.deepEqual(keyBytes(fresh.draft,'keymap',50),[8,1,0,0],'S still owns pattern 1');
+    assert.deepEqual(keyBytes(fresh.draft,'keymap',34),[0,0,0,0],'W did not become a second owner of pattern 1');
+    assert.deepEqual(owners(fresh.draft,1),[50]);
+    assert.throws(()=>fresh.edit('keymap',[{slot:34,field:'binding',value:{type:'dks',index:1}}]),/DKS pattern 1 already used by another key reference/,'a direct transaction cannot share a pattern either');
+    assert.equal(fresh.diff().length,0);
+    assert.equal((await fresh.apply(transport,{verifyBaseline:true})).status,'verified');
+    assert.deepEqual(writeFrames(device),[],'nothing was written');assert.deepEqual(owners(device.blocks,1),[50]);
+  }finally{await transport.close();}
+});
+test('rebase fallback retries units in any order: W taking pattern 1 applies once S has moved off it',async()=>{
+  const {ConfigSession,readSnapshot}=api(),{device,transport}=await setup({cleanAdvanced:true});
+  try{
+    device.blocks.rt[50*8]=1;device.blocks.rt[33*8]=1;
+    device.blocks.dks.set(patchPattern(device.blocks.dks,1,dksPattern(),capability));device.blocks.keymap.set([8,1,0,0],50*4);
+    const current=new ConfigSession(await readSnapshot(transport,capability),capability);device.sent=[];
+    current.edit('rt',[{slot:33,field:'actuationMm',value:3.4}]);// will no longer fit: forces the fallback
+    current.advanced({type:'dks',slots:[50],index:2,pattern:dksPattern([8,9,10,11])});
+    current.advanced({type:'dks',slots:[34],index:1,pattern:dksPattern()});
+    device.blocks.rt[33*8]=2;
+    assert.ok((await current.apply(transport,{verifyBaseline:true})).conflicts.includes('rt'));
+    const pending=current.pendingEdits();pending.groups.keymap.reverse();// W's unit is tried before S's
+    const fresh=new ConfigSession(await readSnapshot(transport,capability),capability),outcome=fresh.rebase(pending);
+    assert.deepEqual(outcome.failed,[{block:'rt',path:'records[33].actuationMm'}]);assert.match(outcome.error,/travel/);
+    assert.deepEqual(keyBytes(fresh.draft,'keymap',50),[8,2,0,0]);assert.deepEqual(keyBytes(fresh.draft,'keymap',34),[8,1,0,0]);
+    assert.equal((await fresh.apply(transport,{verifyBaseline:true})).status,'verified');
+    assert.deepEqual([keyBytes(device.blocks,'keymap',50),keyBytes(device.blocks,'keymap',34)],[[8,2,0,0],[8,1,0,0]]);
+  }finally{await transport.close();}
+});
+test('rebase fallback applies a mutual DKS pattern swap (W 1->2, S 2->1) together when an unrelated RT edit fails',async()=>{
+  const {ConfigSession,readSnapshot}=api(),{device,transport}=await setup({cleanAdvanced:true});
+  try{
+    device.blocks.rt[33*8]=1;device.blocks.rt[34*8]=1;device.blocks.rt[50*8]=1;// 3.4 mm switches on Q, W, S
+    device.blocks.dks.set(patchPattern(device.blocks.dks,1,dksPattern([4,5,6,7]),capability));
+    device.blocks.dks.set(patchPattern(device.blocks.dks,2,dksPattern([8,9,10,11]),capability));
+    device.blocks.keymap.set([8,1,0,0],34*4);// W owns pattern 1
+    device.blocks.keymap.set([8,2,0,0],50*4);// S owns pattern 2
+    const current=new ConfigSession(await readSnapshot(transport,capability),capability);device.sent=[];
+    current.edit('rt',[{slot:33,field:'actuationMm',value:3.4}]);// will fail after external switch swap
+    current.transaction({keymap:[{slot:34,field:'binding',value:{type:'dks',index:2}},{slot:50,field:'binding',value:{type:'dks',index:1}}]});
+    device.blocks.rt[33*8]=2;// external switch swap on Q forces fallback
+    assert.ok((await current.apply(transport,{verifyBaseline:true})).conflicts.includes('rt'));
+    const fresh=new ConfigSession(await readSnapshot(transport,capability),capability),outcome=fresh.rebase(current.pendingEdits());
+    assert.deepEqual(outcome.conflicts,[]);
+    assert.deepEqual(outcome.failed,[{block:'rt',path:'records[33].actuationMm'}]);assert.match(outcome.error,/travel/);
+    assert.deepEqual(outcome.applied.map(c=>c.path).sort(),['records[34].binding','records[50].binding']);
+    assert.deepEqual(keyBytes(fresh.draft,'keymap',34),[8,2,0,0],'W takes pattern 2');
+    assert.deepEqual(keyBytes(fresh.draft,'keymap',50),[8,1,0,0],'S takes pattern 1');
+    assert.equal((await fresh.apply(transport,{verifyBaseline:true})).status,'verified');
+    assert.deepEqual([keyBytes(device.blocks,'keymap',34),keyBytes(device.blocks,'keymap',50)],[[8,2,0,0],[8,1,0,0]]);
+  }finally{await transport.close();}
+});
+test('rebase: a macro block left undecodable elsewhere conflicts only the macro edit; an unrelated colour still re-applies',async()=>{
+  const {ConfigSession,readSnapshot}=api(),{device,transport,current}=await withMacro([4]);
+  try{
+    current.edit('macro',[{field:'macros',value:[{sourceIndex:0,events:[event(4),event(5)]}]}]);current.edit('colors',[rgb]);
+    new DataView(device.blocks.macro.buffer).setUint32(0,5,true);// pointer out of range
+    assert.ok((await current.apply(transport,{verifyBaseline:true})).conflicts.includes('macro'));assert.deepEqual(writeFrames(device),[]);
+    const fresh=new ConfigSession(await readSnapshot(transport,capability),capability);
+    const outcome=fresh.rebase(current.pendingEdits());
+    assert.deepEqual(outcome,{applied:[{block:'colors',path:'records[34].rgb'}],conflicts:[{block:'macro',path:'fields.macros'}]});
+  }finally{await transport.close();}
+});

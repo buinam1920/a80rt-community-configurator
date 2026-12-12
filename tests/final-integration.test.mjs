@@ -76,7 +76,9 @@ test('host recovery completion stays in the selected model library after an in-f
  const settle=async()=>{for(let i=0;i<8;i++)await new Promise(resolve=>setImmediate(resolve));};
  try{
   await import('../dist/app.js?task8-recovery-library');await settle();await get('sample-button').trigger('click');await settle();
-  const input=get('core-actuationMm');input.value='1.25';await input.trigger('change');await new Promise(resolve=>setTimeout(resolve,375));assert.equal(putStarted,true);
+  const input=get('core-actuationMm');input.value='1.25';await input.trigger('change');
+  // The recovery save is debounced (350 ms): poll for it instead of a fixed sleep so a loaded CI runner cannot flake.
+  for(const deadline=Date.now()+10000;!putStarted&&Date.now()<deadline;)await new Promise(resolve=>setTimeout(resolve,10));assert.equal(putStarted,true,'the debounced recovery save started');
   get('profile-model').value='a80rt-u-dongle';await get('profile-model').trigger('change');await settle();finishSave();await settle();
   assert.equal(get('profile-model').value,'a80rt-u-dongle','browsing a library must persist across draft refresh');assert.equal(get('profile-recover').disabled,false);await get('profile-recover').trigger('click');
   assert.match(get('profile-status').textContent,/identity|model/i,'dongle recovery must be selected, so loading into a wired session is rejected');assert.equal(get('profile-confirm').disabled,true);

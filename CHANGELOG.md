@@ -2,6 +2,10 @@
 
 Detailed notes for each release are in [docs/](docs/).
 
+## 1.1.3 — 2026-12-12
+
+Safer writing from several places: Apply re-reads the blocks it is about to write (and the blocks that reference them) and stops before sending anything if another tab, the tray exe or the vendor driver changed them; **Read configuration** then re-applies only your edited fields and keeps the other changes; the read-back checks the whole written block; the web version tells users on every OS to close other writers and states the limit of the check. A visible **Stop reconnecting** button while the keyboard sleeps; a failed read after waking is retried (up to 3 times) instead of leaving the app on battery only. Battery is remembered per physical receiver (exe) and never shared between two receivers of the same model, cleared on the USB cable, and kept as "last known" on an invalid reading; the tray battery belongs to the window that reported it and ignores late or restated older reports. A Stop on a read survives automatic reconnects; waking re-reads an unedited configuration; Connect waits for the old receiver handle to close. A paused GIF background no longer sticks on its still frame. Pages: tests before deploy, Content-Security-Policy, safer staging. [Notes](docs/release-1.1.3.md)
+
 ## 1.1.2 — 2026-11-22
 
 Start with Windows: an opt-in toggle (sidebar checkbox in the exe, and the tray menu) starts the exe hidden in the tray at sign-in, with the keyboard connection, battery and profile hotkeys working. Receiver battery refreshes every 5 seconds and a failed read no longer keeps showing the old percentage. [Notes](docs/release-1.1.2.md)

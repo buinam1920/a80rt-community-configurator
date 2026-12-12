@@ -111,6 +111,14 @@ namespace A80RT {
         public readonly BlockingCollectionQueue Queue = new BlockingCollectionQueue();
         public bool Ready;
         public long Active;
+        // Highest /hotkeys/state sequence number seen from this window; older POSTs that arrive late are dropped.
+        public long Seq;
+    }
+
+    // Highest /hotkeys/state sequence number of a window whose event stream closed, and when.
+    internal sealed class SeqMark {
+        public long Seq;
+        public long Ticks;
     }
 
     internal sealed class BlockingCollectionQueue {
@@ -224,12 +232,20 @@ namespace A80RT {
         private static readonly Dictionary<string, byte[]> Assets = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
         private static readonly Dictionary<string, ClientState> Listeners = new Dictionary<string, ClientState>();
         private static readonly Dictionary<string, string> Pending = new Dictionary<string, string>();
+        // A window's event stream can drop and reconnect (sleep, network hiccup, bridge restart of
+        // the stream). Its POST sequence keeps counting across that, so the highest number seen is
+        // kept for a while after the stream closes: a delayed older POST that lands right after the
+        // reconnect is still dropped. Bounded by age and count so departed windows cannot pile up.
+        private static readonly Dictionary<string, SeqMark> DepartedSeqs = new Dictionary<string, SeqMark>();
+        private const int DepartedSeqLimit = 256;
+        private static readonly long DepartedSeqTtlTicks = TimeSpan.FromMinutes(10).Ticks;
         private static readonly object LockObj = new object();
         private static readonly Regex ClientRe = new Regex("^[A-Za-z0-9_-]{8,64}$");
         private static readonly string RunId = Guid.NewGuid().ToString("N").Substring(0, 8);
         private static long _eventSeq = 0;
         private static long _activitySeq = 0;
-        private static int _port = 8787;
+        private const int DefaultPort = 8787;
+        private static int _port = DefaultPort;
         private static bool _sound = true;
         private static bool _testTrigger = false;
         private static HotkeyWindow _hotkeyWin;
@@ -242,11 +258,19 @@ namespace A80RT {
             try { if (_tray != null) _tray.ShowBalloonTip(3500, "A80RT Configurator", text, ToolTipIcon.Info); } catch {}
         }
         // Pin bàn phím do cửa sổ app báo qua /hotkeys/state (byte 17 khối 0x10, chỉ khi đầu thu).
-        private static int _battery = -1;
-        private static long _batteryTicks = 0;
+        // One immutable report replaces the old (value, stale, ticks) fields, so the tray timer
+        // never mixes fields from two reports. Owner = the app window whose keyboard it is.
+        // At = when the keyboard was actually read (ms since 1970, from the window), not when the
+        // report arrived: heartbeats and focus re-send an old reading and must not look newer.
+        private sealed class BatteryReport {
+            public readonly int Value; public readonly bool Stale; public readonly long Ticks; public readonly string Owner; public readonly long At;
+            public BatteryReport(int value, bool stale, long ticks, string owner, long at) { Value = value; Stale = stale; Ticks = ticks; Owner = owner; At = at; }
+        }
+        private static BatteryReport _batteryReport = new BatteryReport(-1, false, 0, null, 0);
         private static int _batteryShown = -2;
-        private static int _batteryStale = 0;
         private static int _batteryWarned = 101;
+        // Reading time of the newest reading already checked for low-battery balloons.
+        private static long _batteryWarnedAt = 0;
         private static Icon _baseIcon;
         private static IntPtr _batteryHicon = IntPtr.Zero;
         private const string BaseTrayText = "A80RT Configurator";
@@ -342,6 +366,7 @@ namespace A80RT {
                 Application.Run();
                 try { server.Stop(); } catch {}
                 if (_tray != null) { _tray.Visible = false; _tray.Dispose(); }
+                if (_batteryHicon != IntPtr.Zero) { DestroyIcon(_batteryHicon); _batteryHicon = IntPtr.Zero; }
                 if (_hotkeyWin != null) _hotkeyWin.Dispose();
                 return 0;
             }
@@ -350,8 +375,12 @@ namespace A80RT {
         private const string RunKeyPath = "Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Run";
         private const string RunValueName = "A80RT Configurator";
 
+        // A custom --port (e.g. 8787 is taken on this PC) must survive sign-in, or startup would
+        // land on the default port again.
         private static string AutoStartCommand() {
-            return "\\"" + Application.ExecutablePath + "\\" --start-in-tray";
+            string command = "\\"" + Application.ExecutablePath + "\\" --start-in-tray";
+            if (_port != DefaultPort && _port > 0 && _port < 65536) command += " --port " + _port.ToString();
+            return command;
         }
 
         // Starts with Windows only when the Run entry launches this exe quietly in the tray.
@@ -418,6 +447,8 @@ namespace A80RT {
             body["tray"] = true;
             // Start with Windows: the page shows a toggle only when this key is present (exe only).
             body["autostart"] = AutoStartEnabled();
+            // Test runs only: lets the bridge tests observe the tray battery without a tray.
+            if (_testTrigger) { BatteryReport r = CurrentBattery(); body["battery"] = r.Value; body["batteryStale"] = r.Stale; }
             return new JavaScriptSerializer().Serialize(body);
         }
 
@@ -459,7 +490,15 @@ namespace A80RT {
             _appIcon = ico;
             // Logo in the accent colour chosen in the app (saved by an earlier run).
             if (AccentIcon.LoadSaved()) {
-                try { _appIcon = new Icon(AccentIcon.IcoPath); _baseIcon = new Icon(AccentIcon.IcoPath, SystemInformation.SmallIconSize); ico = _baseIcon; } catch { }
+                Icon app = null, small = null;
+                try {
+                    app = new Icon(AccentIcon.IcoPath); small = new Icon(AccentIcon.IcoPath, SystemInformation.SmallIconSize);
+                    _appIcon = app; _baseIcon = small; DisposeIcon(ico); ico = small;
+                } catch {
+                    if (app != null) app.Dispose();
+                    if (small != null) small.Dispose();
+                    _appIcon = ico; _baseIcon = ico;
+                }
             }
             ContextMenuStrip menu = new ContextMenuStrip();
             var titleItem = new ToolStripMenuItem("A80RT Configurator ${pkg.version}") { Enabled = false };
@@ -506,27 +545,62 @@ namespace A80RT {
         private static bool ApplyAccent(string hex) {
             if (string.Equals(hex, AccentIcon.Hex, StringComparison.OrdinalIgnoreCase)) return true;
             if (!AccentIcon.Prepare(hex)) return false;
+            Icon app = null, small = null;
             try {
-                Icon app = new Icon(AccentIcon.IcoPath), small = new Icon(AccentIcon.IcoPath, SystemInformation.SmallIconSize);
+                app = new Icon(AccentIcon.IcoPath); small = new Icon(AccentIcon.IcoPath, SystemInformation.SmallIconSize);
+                Icon oldApp = _appIcon, oldBase = _baseIcon;
                 _appIcon = app;
                 _baseIcon = small;
                 if (_tray != null && _batteryShown < 0) _tray.Icon = small;
                 NativeShell.SetIcon(app);
+                // Replaced icons are no longer shown by the tray or the window: free their GDI handles.
+                DisposeIcon(oldApp);
+                if (!ReferenceEquals(oldBase, oldApp)) DisposeIcon(oldBase);
                 return true;
-            } catch { return false; }
+            } catch {
+                if (app != null && !ReferenceEquals(app, _appIcon)) app.Dispose();
+                if (small != null && !ReferenceEquals(small, _baseIcon)) small.Dispose();
+                return false;
+            }
+        }
+
+        // Caller holds LockObj and has checked that cid is a live window. Ownership:
+        //  - the owner may always update or clear (-1) its own reading;
+        //  - a fresh reading from another window takes over only if it was read after the current
+        //    one (a heartbeat or focus re-sending an older reading never takes over);
+        //  - a stale "last known" value or a -1 from another window is ignored while the owner
+        //    is still connected, so a second or disconnected window cannot wipe the battery;
+        //  - with no live owner, any window may claim (value) or clear (-1).
+        private static void UpdateBatteryLocked(string cid, int battery, bool stale, long at) {
+            BatteryReport current = _batteryReport;
+            bool ownerAlive = current.Owner != null && Listeners.ContainsKey(current.Owner);
+            bool isOwner = current.Owner == cid;
+            if (!isOwner && ownerAlive && !(battery >= 0 && !stale && at > current.At)) return;
+            _batteryReport = battery < 0
+                ? new BatteryReport(-1, false, DateTime.UtcNow.Ticks, null, 0)
+                : new BatteryReport(battery, stale, DateTime.UtcNow.Ticks, cid, at);
+        }
+
+        private static BatteryReport CurrentBattery() {
+            lock (LockObj) return _batteryReport;
         }
 
         private static void RefreshBatteryTray() {
             if (_tray == null) return;
-            int b = Thread.VolatileRead(ref _battery);
-            long ticks = Interlocked.Read(ref _batteryTicks);
+            BatteryReport report = CurrentBattery();
+            int b = report.Value;
+            long ticks = report.Ticks;
             // Không có báo cáo mới trong 2 phút (đóng cửa sổ app, rút đầu thu): bỏ số pin cũ.
             if (b >= 0 && (ticks == 0 || DateTime.UtcNow.Ticks - ticks > TimeSpan.FromMinutes(2).Ticks)) b = -1;
             // Last known value while the keyboard sleeps: kept, drawn grey, no low-battery balloon.
-            bool stale = b >= 0 && Thread.VolatileRead(ref _batteryStale) == 1;
+            bool stale = b >= 0 && report.Stale;
             int shown = b < 0 ? -1 : b + (stale ? 1000 : 0);
             if (shown == _batteryShown) return;
             _batteryShown = shown;
+            // Balloons only for a reading not seen before: a heartbeat, focus or stale-to-fresh
+            // restatement of the same reading never warns twice.
+            bool newReading = report.At > _batteryWarnedAt;
+            if (newReading && !stale) _batteryWarnedAt = report.At;
             IntPtr old = _batteryHicon;
             if (b < 0) {
                 _tray.Icon = _baseIcon;
@@ -536,13 +610,18 @@ namespace A80RT {
                 _batteryHicon = DrawBatteryIcon(b, stale);
                 _tray.Icon = Icon.FromHandle(_batteryHicon);
                 _tray.Text = stale ? "A80RT · Pin " + b + "% (lần cuối, phím đang ngủ)" : "A80RT Configurator · Pin " + b + "%";
-                if (!stale) {
+                if (!stale && newReading) {
                     if (b <= 10 && _batteryWarned > 10) { _batteryWarned = 10; ShowLowBattery(b); }
                     else if (b <= 20 && _batteryWarned > 20) { _batteryWarned = 20; ShowLowBattery(b); }
                     if (b > 25) _batteryWarned = 101;
                 }
             }
             if (old != IntPtr.Zero) DestroyIcon(old);
+        }
+
+        private static void DisposeIcon(Icon icon) {
+            if (icon == null || ReferenceEquals(icon, SystemIcons.Application)) return;
+            try { icon.Dispose(); } catch {}
         }
 
         private static void ShowLowBattery(int b) {
@@ -564,6 +643,12 @@ namespace A80RT {
                     g.DrawString(text, font, Brushes.White, new RectangleF(0, 1, 32, 32), format);
                 return bmp.GetHicon();
             }
+        }
+
+        private static long ExtractJsonLong(string json, string key) {
+            Match m = Regex.Match(json, "\\"" + Regex.Escape(key) + "\\"\\\\s*:\\\\s*(\\\\d{1,15})");
+            long value;
+            return m.Success && long.TryParse(m.Groups[1].Value, out value) ? value : 0;
         }
 
         private static int ExtractJsonInt(string json, string key) {
@@ -833,22 +918,29 @@ namespace A80RT {
 
                         if (path == "/hotkeys/state") {
                             int battery = ExtractJsonInt(trimmed, "battery");
-                            if (battery >= -1 && battery <= 100) {
-                                Interlocked.Exchange(ref _battery, battery);
-                                Interlocked.Exchange(ref _batteryStale, ExtractJsonBool(trimmed, "batteryStale") ? 1 : 0);
-                                Interlocked.Exchange(ref _batteryTicks, DateTime.UtcNow.Ticks);
-                            }
+                            bool batteryStale = ExtractJsonBool(trimmed, "batteryStale");
+                            // seq: per-window counter, so a delayed older POST cannot undo a newer one.
+                            // batteryAt: when the keyboard was read (older windows omit it: use now).
+                            long seq = ExtractJsonLong(trimmed, "seq");
+                            long batteryAt = ExtractJsonLong(trimmed, "batteryAt");
+                            if (batteryAt <= 0) batteryAt = (DateTime.UtcNow.Ticks - 621355968000000000L) / 10000;
                             string cid = ExtractJsonString(trimmed, "client");
                             bool ready = ExtractJsonBool(trimmed, "ready");
                             bool active = ExtractJsonBool(trimmed, "active");
                             lock (LockObj) {
                                 ClientState cs;
                                 if (cid == null || !Listeners.TryGetValue(cid, out cs)) {
+                                    // Unknown windows (no live event stream) never touch the tray battery.
                                     WriteJson(ns, 200, "{\\"known\\":false}");
                                     return;
                                 }
+                                if (seq > 0) {
+                                    if (seq <= cs.Seq) { WriteJson(ns, 200, "{\\"known\\":true,\\"ignored\\":true}"); return; }
+                                    cs.Seq = seq;
+                                }
                                 cs.Ready = ready;
                                 if (active) cs.Active = Interlocked.Increment(ref _activitySeq);
+                                if (battery >= -1 && battery <= 100) UpdateBatteryLocked(cid, battery, batteryStale, batteryAt);
                             }
                             WriteJson(ns, 200, "{\\"known\\":true}");
                             return;
@@ -890,6 +982,19 @@ namespace A80RT {
             }
         }
 
+        // Caller holds LockObj. Drops expired marks, then the oldest beyond the limit.
+        private static void PruneDepartedSeqsLocked() {
+            long now = DateTime.UtcNow.Ticks;
+            List<string> expired = new List<string>();
+            foreach (var kv in DepartedSeqs) if (now - kv.Value.Ticks > DepartedSeqTtlTicks) expired.Add(kv.Key);
+            foreach (string k in expired) DepartedSeqs.Remove(k);
+            while (DepartedSeqs.Count > DepartedSeqLimit) {
+                string oldest = null; long oldestTicks = long.MaxValue;
+                foreach (var kv in DepartedSeqs) if (kv.Value.Ticks < oldestTicks) { oldest = kv.Key; oldestTicks = kv.Value.Ticks; }
+                DepartedSeqs.Remove(oldest);
+            }
+        }
+
         private static void HandleEvents(NetworkStream ns, string query) {
             string cid = "";
             foreach (string part in query.Split('&')) {
@@ -905,7 +1010,14 @@ namespace A80RT {
                 ClientState old;
                 if (Listeners.TryGetValue(cid, out old)) {
                     state.Ready = old.Ready;
+                    state.Seq = old.Seq;
                     old.Queue.Put(null);
+                }
+                PruneDepartedSeqsLocked();
+                SeqMark departed;
+                if (DepartedSeqs.TryGetValue(cid, out departed)) {
+                    if (departed.Seq > state.Seq) state.Seq = departed.Seq;
+                    DepartedSeqs.Remove(cid);
                 }
                 Listeners[cid] = state;
             }
@@ -932,6 +1044,13 @@ namespace A80RT {
                     ClientState cur;
                     if (Listeners.TryGetValue(cid, out cur) && ReferenceEquals(cur, state)) {
                         Listeners.Remove(cid);
+                        if (state.Seq > 0) {
+                            DepartedSeqs[cid] = new SeqMark { Seq = state.Seq, Ticks = DateTime.UtcNow.Ticks };
+                            PruneDepartedSeqsLocked();
+                        }
+                        // The owning window left: keep its last value (the 2-minute expiry still applies)
+                        // but let any other window claim or clear the battery.
+                        if (_batteryReport.Owner == cid) _batteryReport = new BatteryReport(_batteryReport.Value, _batteryReport.Stale, _batteryReport.Ticks, null, _batteryReport.At);
                         List<string> toRemove = new List<string>();
                         foreach (var kv in Pending) if (kv.Value == cid) toRemove.Add(kv.Key);
                         foreach (string k in toRemove) { Pending.Remove(k); hadPending = true; }

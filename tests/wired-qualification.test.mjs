@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {translate} from '../dist/i18n.js';
 import fs from 'node:fs';
 import {A80Transport,ConfigSession,readSnapshot} from '../dist/protocol.js';
 import {identifyDevice} from '../dist/device/capabilities.js';
@@ -190,7 +191,8 @@ test('actual host locks editors and apply after unconfirmed readback, preserves 
     await import('../dist/app.js?task9-unconfirmed-host');await get('connect-button').trigger('click');await get('read-button').trigger('click');
     const input=get('core-pressMm'),original=input.value;input.value='0.01';await input.trigger('change');
     assert.equal(get('apply-button').disabled,false);
-    device.alterReply=(reply,packet)=>{if(packet[1]===0x17&&(packet[3]|packet[4]<<8)===224)reply[60]^=1;return reply;};
+    // Only the post-write readback is altered: the app's pre-write baseline check reads 0x17 too.
+    device.alterReply=(reply,packet)=>{if(packet[1]===0x17&&(packet[3]|packet[4]<<8)===224&&device.sent.some(p=>p[1]===0x27))reply[60]^=1;return reply;};
     await get('apply-button').trigger('click');
     assert.match(get('message').textContent,/Read-back mismatch/);assert.match(get('apply-reason').textContent,/đọc lại.*9|9.*đọc lại/i);
     assert.equal(get('core-pressMm').disabled,true);assert.equal(get('settings-topDeadZone').disabled,true);
@@ -203,6 +205,34 @@ test('actual host locks editors and apply after unconfirmed readback, preserves 
     assert.equal(get('core-pressMm').disabled,false);assert.equal(get('settings-topDeadZone').disabled,false);
     assert.match(get('draft-count').textContent,/0 thay đổi/);
     get('core-pressMm').value=original;await get('core-pressMm').trigger('change');assert.equal(get('apply-button').disabled,false);
+  }finally{
+    await get('disconnect-button').trigger('click');globalThis.document=old.document;globalThis.window=old.window;
+    if(old.navigator)Object.defineProperty(globalThis,'navigator',old.navigator);else delete globalThis.navigator;
+  }
+});
+
+// Another client (tray exe, a second tab, the vendor driver) changed the keyboard after
+// this window read it. Apply must re-read the blocks it is about to write and stop before
+// any write frame, keeping the draft and explaining how to reload.
+test('actual host refuses to overwrite a block changed elsewhere since the read: no write frame, draft kept',async()=>{
+  const old={document:globalThis.document,window:globalThis.window,navigator:Object.getOwnPropertyDescriptor(globalThis,'navigator')};
+  const device=new Wired(),hid=new EventTarget(),elements=[],roots=new Map(),doc=new EventTarget(),win=new EventTarget();
+  const get=id=>elements.findLast(el=>el.id===id)??roots.get(id)??(()=>{const el=new HostElement();roots.set(id,el);return el;})();
+  doc.getElementById=get;doc.createElement=tag=>{const el=new HostElement(tag);elements.push(el);return el;};doc.createTextNode=text=>({textContent:text});doc.hasFocus=()=>true;win.isSecureContext=true;hid.requestDevice=async()=>[device];
+  globalThis.document=doc;globalThis.window=win;Object.defineProperty(globalThis,'navigator',{configurable:true,value:{hid}});
+  try{
+    await import('../dist/app.js?external-change-host');await get('connect-button').trigger('click');await get('read-button').trigger('click');
+    const input=get('core-pressMm');input.value='0.01';await input.trigger('change');
+    assert.equal(get('apply-button').disabled,false);
+    // Simulate the other client: a different RT byte (another key) changed on the device.
+    device.blocks.rt[8*20+2]^=1;device.sent=[];
+    await get('apply-button').trigger('click');
+    assert.equal(device.sent.filter(p=>p[1]>=0x21&&p[1]<=0x28||p[1]===0).length,0,'no write or control frame was sent');
+    assert.ok(device.sent.length>0&&device.sent.every(p=>p[0]===0xaa&&p[1]===0x17),'only the RT block was re-read with its read command');
+    assert.match(get('message').textContent,/Chưa gửi gì: cấu hình trên bàn phím đã bị đổi từ nơi khác.*Rapid Trigger/);
+    assert.equal(translate(get('message').textContent).startsWith('Nothing was sent: the keyboard configuration was changed elsewhere since it was read (Rapid Trigger).'),true);
+    assert.match(get('draft-count').textContent,/1 thay đổi/,'draft kept');assert.equal(get('core-pressMm').value,'0.01');
+    assert.equal(get('core-pressMm').disabled,false,'session is not invalidated because nothing was written');
   }finally{
     await get('disconnect-button').trigger('click');globalThis.document=old.document;globalThis.window=old.window;
     if(old.navigator)Object.defineProperty(globalThis,'navigator',old.navigator);else delete globalThis.navigator;
@@ -344,4 +374,154 @@ test('matching malformed ACK fails closed without retries and preserves draft; u
     device.beforeReply=(reply,packet)=>{if(packet[1]===0x24){const wrong=reply.slice();wrong[1]=0x23;device.emit(wrong);wrong[1]=0x24;wrong[3]^=1;device.emit(wrong);}};
     assert.equal((await session.apply(transport)).status,'verified');
   }finally{await transport.close();}
+});
+
+// 1.1.3 re-review: the recovery after a blocked Apply is "Read configuration". The read
+// re-applies only the fields the user edited, so another key changed elsewhere keeps its new
+// value, and a field changed in both places keeps the keyboard's value and is reported.
+async function appHost(tag){
+  const old={document:globalThis.document,window:globalThis.window,navigator:Object.getOwnPropertyDescriptor(globalThis,'navigator')};
+  const device=new Wired(),hid=new EventTarget(),elements=[],roots=new Map(),doc=new EventTarget(),win=new EventTarget();
+  const get=id=>elements.findLast(el=>el.id===id)??roots.get(id)??(()=>{const el=new HostElement();roots.set(id,el);return el;})();
+  doc.getElementById=get;doc.createElement=tag=>{const el=new HostElement(tag);elements.push(el);return el;};doc.createTextNode=text=>({textContent:text});doc.hasFocus=()=>true;win.isSecureContext=true;hid.requestDevice=async()=>[device];
+  globalThis.document=doc;globalThis.window=win;Object.defineProperty(globalThis,'navigator',{configurable:true,value:{hid}});
+  await import(`../dist/app.js?${tag}`);await get('connect-button').trigger('click');await get('read-button').trigger('click');
+  // A finished host's own timers (e.g. the 8 s Apply note) may still fire: give them an inert
+  // document instead of none, so they cannot throw after the test or write into the next host.
+  const restore=async()=>{await get('disconnect-button').trigger('click');globalThis.document=old.document??inertDocument;globalThis.window=old.window;if(old.navigator)Object.defineProperty(globalThis,'navigator',old.navigator);else delete globalThis.navigator;};
+  return {device,get,restore};
+}
+const inertDocument={getElementById:()=>new HostElement(),createElement:tag=>new HostElement(tag),createTextNode:text=>({textContent:text}),hasFocus:()=>true,addEventListener(){},removeEventListener(){}};
+test('actual host: after a blocked Apply, Read configuration keeps the other key\'s external change and re-applies only the user\'s edit',async()=>{
+  const {device,get,restore}=await appHost('rebase-other-key');
+  try{
+    const input=get('core-pressMm');input.value='0.01';await input.trigger('change');
+    device.blocks.rt[8*20+2]^=1;const theirs=device.blocks.rt.slice(8*20,8*20+8);
+    await get('apply-button').trigger('click');
+    assert.match(get('message').textContent,/Chưa gửi gì.*bấm Đọc cấu hình: app chỉ đưa lại các thay đổi bạn đã sửa/);
+    assert.doesNotMatch(get('message').textContent,/hồ sơ/,'no longer sends the user through a whole-draft profile');
+    await get('read-button').trigger('click');
+    assert.match(get('message').textContent,/^Đã đọc lại và đưa lại 1 thay đổi của bạn; thay đổi từ nơi khác được giữ\./);
+    assert.match(get('draft-count').textContent,/^1 thay đổi/);assert.equal(get('core-pressMm').value,'0.01');
+    device.sent=[];await get('apply-button').trigger('click');
+    assert.match(get('message').textContent,/Đã áp dụng · đọc lại khớp/);
+    assert.deepEqual(device.blocks.rt.slice(8*20,8*20+8),theirs,'the external change on the other key survived the Apply');
+    assert.ok(device.sent.every(packet=>packet[1]!==0x26),'Fn never written');
+  }finally{await restore();}
+});
+test('actual host: a field changed both here and elsewhere keeps the keyboard\'s value after Read configuration and is named',async()=>{
+  const {device,get,restore}=await appHost('rebase-same-field');
+  try{
+    const input=get('core-pressMm');input.value='0.01';await input.trigger('change');
+    const slot=34;device.blocks.rt[slot*8+4]=0x2a;device.blocks.rt[slot*8+5]=0;// press point changed elsewhere
+    const theirs=device.blocks.rt.slice(slot*8,slot*8+8);
+    await get('apply-button').trigger('click');assert.match(get('message').textContent,/Chưa gửi gì/);
+    await get('read-button').trigger('click');
+    assert.match(get('message').textContent,/Trùng chỗ với thay đổi từ nơi khác nên giữ giá trị đang có trên bàn phím: Rapid Trigger · W\./);
+    assert.match(translate(get('message').textContent),/Also changed elsewhere, so the keyboard's value was kept: Rapid Trigger · W\./);
+    assert.match(get('draft-count').textContent,/^0 thay đổi/,'the user\'s edit of that field was not re-applied');
+    assert.deepEqual(device.blocks.rt.slice(slot*8,slot*8+8),theirs);
+  }finally{await restore();}
+});
+test('actual host: a transient read failure after a blocked Apply keeps the edits waiting to be re-applied; the next good read re-applies them',async()=>{
+  const {device,get,restore}=await appHost('rebase-transient-read');
+  try{
+    const input=get('core-pressMm');input.value='0.01';await input.trigger('change');
+    device.blocks.rt[8*20+2]^=1;
+    await get('apply-button').trigger('click');assert.match(get('message').textContent,/Chưa gửi gì/);
+    const send=device.sendReport;let failed=false;
+    device.sendReport=async function(reportId,packet){if(!failed&&packet[1]>=0x10&&packet[1]<=0x18){failed=true;throw new Error('transient USB error');}return send.call(this,reportId,packet);};
+    await get('read-button').trigger('click');
+    assert.ok(failed,'the first read really failed');
+    assert.match(get('message').textContent,/^Đọc chưa hoàn tất: .*Các thay đổi bạn đã sửa vẫn được giữ; bấm Đọc cấu hình lần nữa để đưa lại\.$/);
+    assert.match(translate(get('message').textContent),/Your edits are still kept; press Read configuration again/);
+    device.sendReport=send;
+    await get('read-button').trigger('click');
+    assert.match(get('message').textContent,/^Đã đọc lại và đưa lại 1 thay đổi của bạn; thay đổi từ nơi khác được giữ\./);
+    assert.match(get('draft-count').textContent,/^1 thay đổi/);assert.equal(get('core-pressMm').value,'0.01','the pending press point survived the failed read');
+    await get('read-button').trigger('click');
+    assert.doesNotMatch(get('message').textContent,/đưa lại/,'consumed once the rebase completed');
+  }finally{await restore();}
+});
+test('actual host: Revert before Read configuration discards the edits waiting to be re-applied',async()=>{
+  const {device,get,restore}=await appHost('rebase-revert-discard');
+  try{
+    const input=get('core-pressMm');input.value='0.01';await input.trigger('change');
+    device.blocks.rt[8*20+2]^=1;
+    await get('apply-button').trigger('click');assert.match(get('message').textContent,/Chưa gửi gì/);
+    await get('revert-button').trigger('click');
+    await get('read-button').trigger('click');
+    assert.match(get('message').textContent,/Đã đọc đủ 9/);assert.match(get('draft-count').textContent,/^0 thay đổi/);
+  }finally{await restore();}
+});
+// 1.1.3 sign-off: the edits waiting to be re-applied survive an unexpected rebase error and an
+// automatic reopen of the same device after a link loss; another device drops them.
+const settleHost=async()=>{for(let i=0;i<40;i++)await new Promise(resolve=>setImmediate(resolve));};
+async function blockedApply(tag){
+  const hosted=await appHost(tag),{device,get}=hosted;
+  const input=get('core-pressMm');input.value='0.01';await input.trigger('change');
+  device.blocks.rt[8*20+2]^=1;
+  await get('apply-button').trigger('click');assert.match(get('message').textContent,/Chưa gửi gì/);
+  return hosted;
+}
+test('actual host: an unexpected rebase error keeps the edits waiting; the next Read configuration re-applies them',async()=>{
+  const {get,restore}=await blockedApply('rebase-throws');
+  const rebase=ConfigSession.prototype.rebase;let thrown=false;
+  ConfigSession.prototype.rebase=function(pending){if(!thrown){thrown=true;throw new Error('unexpected');}return rebase.call(this,pending);};
+  try{
+    await get('read-button').trigger('click');
+    assert.ok(thrown);
+    assert.match(get('message').textContent,/^Đã đọc lại nhưng chưa đưa lại được thay đổi của bạn: unexpected\. Các thay đổi bạn đã sửa vẫn được giữ; bấm Đọc cấu hình lần nữa để đưa lại\.$/);
+    assert.equal(translate(get('message').textContent),'Read again, but your changes could not be re-applied yet: unexpected. Your edits are still kept; press Read configuration again to re-apply them.');
+    assert.match(get('draft-count').textContent,/^0 thay đổi/);
+    await get('read-button').trigger('click');
+    assert.match(get('message').textContent,/^Đã đọc lại và đưa lại 1 thay đổi của bạn; thay đổi từ nơi khác được giữ\./);
+    assert.equal(get('core-pressMm').value,'0.01');
+  }finally{ConfigSession.prototype.rebase=rebase;await restore();}
+});
+test('actual host: a link loss during the recovery read reopens the same device and still re-applies the pending edits',async()=>{
+  const {device,get,restore}=await blockedApply('rebase-relink');
+  const rebase=ConfigSession.prototype.rebase;let rebased=null;
+  ConfigSession.prototype.rebase=function(pending){rebased=this;return rebase.call(this,pending);};
+  try{
+    navigator.hid.getDevices=async()=>[device];let lost=false;
+    device.alterReply=(reply,packet)=>{if(lost||packet[1]<0x10||packet[1]>0x18)return reply;lost=true;const loss=new Uint8Array(reply.length);loss.set([0x55,0xfc,4,0,0]);return loss;};
+    await get('read-button').trigger('click');await settleHost();
+    assert.ok(lost,'the recovery read hit a link loss');assert.match(get('message').textContent,/mất liên lạc/);
+    await new Promise(resolve=>setTimeout(resolve,3300));await settleHost();
+    assert.ok(device.opened,'the same device was reopened automatically');
+    assert.match(get('message').textContent,/^Đã đọc lại và đưa lại 1 thay đổi của bạn; thay đổi từ nơi khác được giữ\./);
+    assert.equal(rebased?.diff().length,1,'the fresh read carries the re-applied edit');assert.equal(get('core-pressMm').value,'0.01');
+    assert.ok(device.sent.every(packet=>packet[1]!==0x26),'Fn never written');
+  }finally{ConfigSession.prototype.rebase=rebase;await restore();}
+});
+test('actual host: connecting a different device drops the edits waiting to be re-applied',async()=>{
+  const {get,restore}=await blockedApply('rebase-other-device');
+  try{
+    const other=new Wired();navigator.hid.requestDevice=async()=>[other];
+    await get('disconnect-button').trigger('click');await get('connect-button').trigger('click');await get('read-button').trigger('click');
+    assert.ok(other.opened);
+    assert.match(get('message').textContent,/^Đã đọc đủ 9/);assert.match(get('draft-count').textContent,/^0 thay đổi/);
+  }finally{await restore();}
+});
+test('actual host: recovery read on A fails, B is connected without a read, A is reconnected: the edits waiting for A are gone',async()=>{
+  const {device,get,restore}=await blockedApply('rebase-a-b-a');
+  try{
+    device.nativeId='aaaa1111aaaa1111';const other=new Wired();other.nativeId='bbbb2222bbbb2222';
+    const send=device.sendReport;let failed=false;
+    device.sendReport=async function(reportId,packet){if(!failed&&packet[1]>=0x10&&packet[1]<=0x18){failed=true;throw new Error('transient USB error');}return send.call(this,reportId,packet);};
+    await get('read-button').trigger('click');
+    assert.ok(failed);assert.match(get('message').textContent,/Các thay đổi bạn đã sửa vẫn được giữ/);
+    device.sendReport=send;
+    navigator.hid.requestDevice=async()=>[other];
+    await get('disconnect-button').trigger('click');await get('connect-button').trigger('click');
+    assert.ok(other.opened,'B is connected');assert.ok(!device.opened);
+    navigator.hid.requestDevice=async()=>[device];
+    await get('disconnect-button').trigger('click');await get('connect-button').trigger('click');
+    assert.ok(device.opened,'back on A');
+    await get('read-button').trigger('click');
+    assert.match(get('message').textContent,/^Đã đọc đủ 9/,'nothing from before B is re-applied');
+    assert.doesNotMatch(get('message').textContent,/đưa lại/);
+    assert.match(get('draft-count').textContent,/^0 thay đổi/);assert.notEqual(get('core-pressMm').value,'0.01');
+  }finally{await restore();}
 });

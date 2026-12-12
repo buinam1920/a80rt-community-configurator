@@ -8,7 +8,7 @@ import {ConfigSession} from '../dist/config/session.js';
 import {createPresetLibrary} from '../dist/config/presets.js';
 import {mountCoreEditors} from '../dist/ui/core-editors.js';
 import {translate} from '../dist/i18n.js';
-import {stagePages} from '../scripts/stage-pages.mjs';
+import {stagePages,checkStagePaths,inlineScriptHashes,cspCoversInlineScripts,contentSecurityPolicy,within,replaceDir} from '../scripts/stage-pages.mjs';
 
 class Element{
   constructor(tag='div'){
@@ -30,7 +30,7 @@ function* walk(el){yield el;for(const child of el.children)yield* walk(child);}
 
 async function runAppWithHost({tag,hostname,origin,bridgeConfig=null}){
   const elements=new Map(),get=id=>{if(!elements.has(id)){const el=new Element();el.id=id;elements.set(id,el);}return elements.get(id);};
-  get('autostart-row').hidden=true;
+  get('autostart-row').hidden=true;get('web-notice').hidden=true;
   const old={
     document:globalThis.document,
     window:globalThis.window,
@@ -81,6 +81,11 @@ test('hosted web origin skips local hotkey bridge probes and hides desktop-only 
     assert.equal(get('notify-enable').hidden,true,'web version does not prompt for desktop hotkey notifications');
     assert.equal(get('autostart-row').hidden,true,'Start with Windows stays hidden on web');
     assert.equal(translate(get('hotkey-status-text').textContent),'Shortcuts (this tab only): Ctrl+Alt+1 → LoL · Ctrl+Alt+2 → Apex');
+    // Writes stay enabled on the web, with a clear warning about the tray exe and other tabs.
+    assert.equal(get('web-notice').hidden,false,'hosted web warns before Apply');
+    // Every OS, not only Windows, and the limit of the pre-write check is stated.
+    assert.match(get('web-notice').textContent,/Windows, macOS hay Linux/);assert.match(get('web-notice').textContent,/vẫn có thể bị ghi đè/);
+    assert.match(translate(get('web-notice').textContent),/^Web version: before you Apply, close everything else that writes to the keyboard, on Windows, macOS or Linux: .*can still be overwritten\.$/);
   }finally{restore();}
 });
 
@@ -97,6 +102,7 @@ test('loopback origin still probes the local hotkey bridge, opens SSE, and offer
     assert.match(sseUrls[0],/^\.\/hotkeys\/events\?client=/);
     assert.match(get('hotkey-status-text').textContent,/^Phím tắt: /);
     assert.equal(get('notify-enable').hidden,false,'Python browser bridge still offers notification opt-in');
+    assert.equal(get('web-notice').hidden,true,'the local app does not show the hosted-web warning');
   }finally{restore();}
 });
 
@@ -228,8 +234,144 @@ test('GitHub Pages workflow pins actions by SHA, scopes deploy permissions, and 
   assert.match(workflow,/permissions:\s*\{\}/,'top-level default permissions are empty');
   assert.match(workflow,/persist-credentials:\s*false/);
   assert.match(workflow,/node scripts\/stage-pages\.mjs _site/);
+  const testStep=workflow.indexOf('run: npm test'),stageStep=workflow.indexOf('node scripts/stage-pages.mjs');
+  assert.ok(testStep>0&&testStep<stageStep,'the test suite runs before anything is staged or deployed');
   assert.match(workflow,/path:\s*_site/);
   const uses=[...workflow.matchAll(/uses:\s*([^\s#]+)/g)].map(m=>m[1]);
   assert.ok(uses.length>=5,'all workflow actions are present');
   for(const ref of uses)assert.match(ref,/@[0-9a-f]{40}$/,`action must be pinned to a full commit SHA: ${ref}`);
+});
+
+// ---------- 1.1.3: CSP and staging safety ----------
+test('index.html ships a Content-Security-Policy that allows exactly its inline scripts by hash and the media the app uses',()=>{
+  const html=fs.readFileSync(new URL('../dist/index.html',import.meta.url),'utf8');
+  const policy=contentSecurityPolicy(html),directives=Object.fromEntries(policy.split(';').map(d=>d.trim().split(/\s+/)).map(([name,...values])=>[name,values]));
+  assert.ok(html.indexOf('http-equiv="Content-Security-Policy"')<html.indexOf('<script'),'CSP precedes every script');
+  assert.equal(inlineScriptHashes(html).length,2,'import map and theme bootstrap');
+  assert.ok(cspCoversInlineScripts(html),'every inline script is allowed by hash');
+  assert.ok(!policy.includes("'unsafe-inline'")&&!policy.includes("'unsafe-eval'"));
+  assert.deepEqual(directives['default-src'],["'self'"]);
+  assert.deepEqual(directives['object-src'],["'none'"]);assert.deepEqual(directives['base-uri'],["'none'"]);
+  for(const source of ['data:','blob:'])assert.ok(directives['img-src'].includes(source),`img-src ${source} (logo favicon, theme background)`);
+  assert.ok(directives['media-src'].includes('blob:'),'video background');
+  assert.ok(directives['connect-src'].includes("'self'")&&directives['connect-src'].includes('data:'),'local bridge and theme import');
+  assert.deepEqual(directives['worker-src'],["'self'"]);
+  assert.match(html,/<link rel="icon" href="data:image\/svg\+xml/,'the SVG data-URI favicon is covered by img-src data:');
+});
+
+const tempDist=()=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'a80rt-stage-src-')),source=path.join(root,'dist');
+  fs.cpSync(new URL('../dist/',import.meta.url),source,{recursive:true});return {root,source};
+};
+test('stagePages refuses an output that is, contains or sits inside the source, before deleting anything',()=>{
+  const {root,source}=tempDist();
+  try{
+    const marker=path.join(source,'marker.txt');fs.writeFileSync(marker,'keep');
+    for(const outDir of [source,path.join(source,'_site'),path.join(source,'icons'),root,path.join(source,'..')]){
+      assert.throws(()=>stagePages({sourceDir:source,outDir,revision:'abc1234'}),/Refusing to stage/,outDir);
+      assert.ok(fs.existsSync(marker),`source untouched after ${outDir}`);
+    }
+    if(process.platform==='win32')assert.throws(()=>checkStagePaths(source,source.toUpperCase()),/Refusing/,'case-insensitive on Windows');
+    assert.throws(()=>stagePages({sourceDir:source}),/outDir is required/);
+    assert.throws(()=>stagePages({sourceDir:path.join(root,'missing'),outDir:path.join(root,'out')}),/Source directory not found/);
+    assert.equal(fs.readdirSync(source).length,fs.readdirSync(new URL('../dist/',import.meta.url)).length+1,'nothing was added to the source');
+  }finally{fs.rmSync(root,{recursive:true,force:true});}
+});
+
+test('a failed stage leaves an existing output untouched and removes its temporary directory',()=>{
+  const {root,source}=tempDist(),out=path.join(root,'_site');
+  try{
+    fs.mkdirSync(out);fs.writeFileSync(path.join(out,'previous.txt'),'last good deploy');
+    const sw=path.join(source,'service-worker.js');
+    // Same count, different module: a length-only comparison would accept this.
+    fs.writeFileSync(sw,fs.readFileSync(sw,'utf8').replace("'ui/theme.js'","'ui/themes.js'"));
+    assert.throws(()=>stagePages({sourceDir:source,outDir:out,revision:'abc1234'}),/MODULES and importmap mismatch.*ui\/themes\.js/);
+    assert.equal(fs.readFileSync(path.join(out,'previous.txt'),'utf8'),'last good deploy');
+    assert.deepEqual(fs.readdirSync(root).sort(),['_site','dist'],'no staging leftovers');
+  }finally{fs.rmSync(root,{recursive:true,force:true});}
+});
+
+test('a staged artifact replaces the previous output and keeps the CSP hashes in step with the stamped import map',()=>{
+  const {root,source}=tempDist(),out=path.join(root,'_site');
+  try{
+    fs.mkdirSync(out);fs.writeFileSync(path.join(out,'stale.txt'),'old');
+    const {token,outDir}=stagePages({sourceDir:source,outDir:out,revision:'def5678'});
+    assert.equal(outDir,fs.realpathSync.native(out));
+    assert.ok(!fs.existsSync(path.join(out,'stale.txt')),'previous output replaced');
+    const html=fs.readFileSync(path.join(out,'index.html'),'utf8');
+    assert.ok(html.includes(`./app.js?v=${token}`));
+    assert.ok(cspCoversInlineScripts(html),'stamped import map hash is in the CSP');
+    assert.notDeepEqual(inlineScriptHashes(html),inlineScriptHashes(fs.readFileSync(path.join(source,'index.html'),'utf8')),'the import map hash changed with the token');
+    assert.deepEqual(fs.readdirSync(root).sort(),['_site','dist']);
+  }finally{fs.rmSync(root,{recursive:true,force:true});}
+});
+
+// ---------- 1.1.3 re-review: path segments, links as output, safe swap ----------
+test('containment is decided by path segments: "..release" inside dist is inside, "..dist" next to the output is inside it',()=>{
+  const root=path.resolve(os.tmpdir(),'a80rt-within');
+  assert.equal(within(path.join(root,'dist'),path.join(root,'dist','..release')),true,'./dist/..release is inside dist');
+  assert.equal(within(root,path.join(root,'..dist')),true,'a source named ..dist sits inside the output parent');
+  assert.equal(within(path.join(root,'dist'),path.join(root,'release')),false);
+  assert.equal(within(path.join(root,'dist'),root),false);
+  assert.equal(within(path.join(root,'dist'),path.join(root,'dist')),true);
+  const {root:tmp,source}=tempDist();
+  try{
+    const marker=path.join(source,'marker.txt');fs.writeFileSync(marker,'keep');
+    assert.throws(()=>stagePages({sourceDir:source,outDir:path.join(source,'..release'),revision:'abc1234'}),/Refusing to stage.*inside it/);
+    assert.ok(fs.existsSync(marker));assert.ok(!fs.existsSync(path.join(source,'..release')),'nothing staged into the source');
+    const dotted=path.join(tmp,'..dist');fs.cpSync(source,dotted,{recursive:true});
+    assert.throws(()=>stagePages({sourceDir:dotted,outDir:tmp,revision:'abc1234'}),/Refusing to stage.*contains the source/);
+    assert.ok(fs.existsSync(path.join(dotted,'index.html')),'source named ..dist untouched');
+  }finally{fs.rmSync(tmp,{recursive:true,force:true});}
+});
+
+test('an output that is a symbolic link or junction is refused and its target is never deleted',()=>{
+  const {root,source}=tempDist(),target=path.join(root,'precious'),link=path.join(root,'_site');
+  try{
+    fs.mkdirSync(target);fs.writeFileSync(path.join(target,'keep.txt'),'do not delete');
+    fs.symlinkSync(target,link,process.platform==='win32'?'junction':'dir');
+    assert.throws(()=>stagePages({sourceDir:source,outDir:link,revision:'abc1234'}),/symbolic link or junction/);
+    assert.equal(fs.readFileSync(path.join(target,'keep.txt'),'utf8'),'do not delete');
+    assert.ok(fs.lstatSync(link).isSymbolicLink(),'the link itself is left alone');
+    const file=path.join(root,'file.txt');fs.writeFileSync(file,'x');
+    assert.throws(()=>checkStagePaths(source,file),/not a directory/);
+  }finally{fs.rmSync(root,{recursive:true,force:true});}
+});
+
+test('the output swap restores the previous output when moving the new one in fails',()=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'a80rt-swap-')),out=path.join(root,'_site'),staging=path.join(root,'.staging');
+  try{
+    fs.mkdirSync(out);fs.writeFileSync(path.join(out,'previous.txt'),'last good deploy');fs.mkdirSync(staging);fs.writeFileSync(path.join(staging,'index.html'),'new');
+    const failing={...fs,existsSync:fs.existsSync,rmSync:fs.rmSync,renameSync:(from,to)=>{if(from===staging)throw new Error('rename failed');return fs.renameSync(from,to);}};
+    assert.throws(()=>replaceDir(staging,out,failing),/rename failed/);
+    assert.equal(fs.readFileSync(path.join(out,'previous.txt'),'utf8'),'last good deploy','old output restored');
+    assert.deepEqual(fs.readdirSync(root).sort(),['.staging','_site'],'no backup left behind');
+    replaceDir(staging,out);
+    assert.equal(fs.readFileSync(path.join(out,'index.html'),'utf8'),'new');
+    assert.deepEqual(fs.readdirSync(root),['_site'],'backup removed after a good swap');
+  }finally{fs.rmSync(root,{recursive:true,force:true});}
+});
+
+test('every new 1.1.3 Vietnamese UI string has an English translation',()=>{
+  const blocks=['Thông tin thiết bị','Thiết lập chung','Gán phím','Thiết lập đèn','Màu từng phím','Macro','Lớp Fn','Rapid Trigger','DKS'];
+  const strings=[
+    'Dừng tự kết nối','Đã dừng tự kết nối lại. Bấm Kết nối khi bàn phím đã thức.',
+    'Bấm một phím để đánh thức · app tự thử lại khoảng vài giây một lần (lâu hơn khi cửa sổ bị ẩn)',
+    'Bản web: trước khi Áp dụng, đóng mọi nơi khác đang ghi vào bàn phím — trên Windows, macOS hay Linux: các tab hoặc cửa sổ A80RT khác, driver hãng, và trên Windows cả A80RT Configurator (.exe) ở khay hệ thống. Bản web không thấy và không khóa được các nơi đó. App đọc lại bàn phím ngay trước khi ghi và dừng nếu thấy thay đổi, nhưng một lần ghi khác chen vào đúng lúc đang gửi vẫn có thể bị ghi đè.',
+    'Đang kiểm tra thay đổi từ nơi khác…',...blocks.map(name=>`Đang kiểm tra thay đổi từ nơi khác · ${name}…`),
+    'Chưa đọc được cấu hình sau 3 lần tự thử. Bấm Đọc cấu hình để thử lại.',
+    'Đã gửi nhưng bàn phím vừa bị ghi từ nơi khác trong lúc áp dụng (Màu từng phím); chưa xác nhận được. Đóng nơi đang ghi rồi bấm Đọc cấu hình trước khi chỉnh tiếp.',
+    'Đã đọc lại và đưa lại 2 thay đổi của bạn; thay đổi từ nơi khác được giữ. Kiểm tra rồi bấm Áp dụng.',
+    'Đã đọc lại và đưa lại 1 thay đổi của bạn. Trùng chỗ với thay đổi từ nơi khác nên giữ giá trị đang có trên bàn phím: Màu từng phím · W, DKS · mẫu 3, Gán phím · vị trí 99, Macro · danh sách. Kiểm tra rồi bấm Áp dụng.',
+    'Đã đọc lại nhưng chưa đưa lại được thay đổi của bạn: keymap[3] macro reference requires repair in the same transaction. Hãy chỉnh lại trên bản đọc mới.',
+    'Chưa gửi gì: cấu hình trên bàn phím đã bị đổi từ nơi khác kể từ lần đọc (Màu từng phím, Thiết lập đèn). Bản nháp vẫn giữ nguyên. Đóng nơi đang ghi (app .exe ở khay, tab A80RT khác, driver hãng) rồi bấm Đọc cấu hình: app chỉ đưa lại các thay đổi bạn đã sửa lên bản đọc mới, thay đổi từ nơi khác được giữ.',
+    'Chưa chuyển được sang Apex: cấu hình trên bàn phím đã bị đổi từ nơi khác; chưa gửi gì. Bấm Đọc cấu hình (app chỉ đưa lại thay đổi của profile, giữ thay đổi từ nơi khác) rồi Áp dụng.',
+  ];
+  for(const text of strings){const english=translate(text);assert.notEqual(english,text,text);assert.doesNotMatch(english,/[ăâđêôơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ]/i,english);}
+  assert.match(translate(strings.at(-2)),/\(Per-key colors, Lighting settings\)/,'block names are translated inside the conflict message');
+  // Every Vietnamese literal the 1.1.3 code renders is one of the strings above.
+  const app=fs.readFileSync(new URL('../dist/app.js',import.meta.url),'utf8');
+  for(const literal of ['Dừng tự kết nối','kiểm tra thay đổi từ nơi khác','Chưa gửi gì: cấu hình trên bàn phím','lần tự thử','đã bị đổi từ nơi khác; chưa gửi gì','Đã đọc lại và đưa lại','Trùng chỗ với thay đổi từ nơi khác','Đã đọc lại nhưng chưa đưa lại được','vừa bị ghi từ nơi khác trong lúc áp dụng','Windows, macOS hay Linux'])assert.ok(app.includes(literal),literal);
+  assert.match(translate(strings.at(-4)),/kept: Per-key colors · W, DKS · pattern 3, Key bindings · position 99, Macro · list\. Check/);
+  assert.match(translate(strings.at(-5)),/^Read again and re-applied your 2 changes;/);
 });

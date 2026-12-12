@@ -1,10 +1,10 @@
-# A80RT Community Configurator — 1.1.2
+# A80RT Community Configurator — 1.1.3
 
 An unofficial community configurator compatible with LEOBOG A80RT keyboards. This project is not affiliated with or endorsed by LEOBOG. Product names identify compatible hardware only.
 
 **[Open web version](https://buinam1920.github.io/a80rt-community-configurator/)** — runs in Chrome, Edge, Brave, Opera, or Vivaldi over WebHID on Windows, macOS, Linux, and ChromeOS (no download).
 
-**[Download for Windows](https://github.com/buinam1920/a80rt-community-configurator/releases/tag/v1.1.2)** — choose `A80RT-Configurator-1.1.2.exe` under Assets (adds global in-game hotkeys, system tray, Start with Windows, and auto-detect without the browser device picker).
+**[Download for Windows](https://github.com/buinam1920/a80rt-community-configurator/releases/tag/v1.1.3)** — choose `A80RT-Configurator-1.1.3.exe` under Assets (adds global in-game hotkeys, system tray, Start with Windows, and auto-detect without the browser device picker).
 
 ## Getting started
 
@@ -13,6 +13,7 @@ An unofficial community configurator compatible with LEOBOG A80RT keyboards. Thi
 1. Open [the web version](https://buinam1920.github.io/a80rt-community-configurator/) in a Chromium-based desktop browser (Chrome, Edge, Brave, Opera, or Vivaldi). Firefox and Safari do not support WebHID.
 2. Close the manufacturer's configuration page, click **Connect keyboard**, choose **A80RT U** (USB cable) or **A80RT U Dongle** (2.4 GHz), and read all nine configuration blocks before editing.
 3. Edit the draft, review the changes, then click **Apply**. You can also install the page as an app (PWA) from the browser address bar.
+   Before you apply, close everything else that writes to the keyboard, on Windows, macOS and Linux alike: other A80RT tabs or windows, the vendor driver, and on Windows the tray `.exe`. The web version cannot see or lock them. Just before writing, Apply reads the affected blocks again and stops without sending anything if another program changed them since your read; then press **Read configuration**, which re-applies only the fields you edited and keeps the other program's changes (a field changed in both places keeps the keyboard's value and is named). This check narrows but cannot close the window: a write from elsewhere that lands while Apply is sending can still be overwritten, and is reported as unconfirmed when the read-back shows it.
 4. Profile shortcuts work while the configurator has focus; global in-game hotkeys, tray battery, and Start with Windows require the Windows `.exe`.
 5. **Linux:** if the browser cannot open the keyboard, create `/etc/udev/rules.d/70-a80rt.rules` (numbered before systemd's `73-seat-late.rules` so `uaccess` applies) with rules scoped to the supported IDs:
    ```text
@@ -132,7 +133,7 @@ npm run build
 npm test
 ```
 
-The 1.1.2 build passes **295 automated tests**, including executable and Python bridge tests. To build without overwriting an executable that is already running, set `A80RT_BUILD_OUTPUT`. Set `A80RT_TEST_EXE` to test that specific output.
+The 1.1.3 build passes **371 automated tests**, including executable and Python bridge tests. To build without overwriting an executable that is already running, set `A80RT_BUILD_OUTPUT`. Set `A80RT_TEST_EXE` to test that specific output.
 
 For source-based serving, Python's standard library is sufficient:
 
@@ -144,7 +145,7 @@ Alternatively, run `start.cmd`. It prefers the executable when available and oth
 
 To install the PWA, open [the web version](https://buinam1920.github.io/a80rt-community-configurator/) (or `http://localhost:8787/` when serving from source) and use the browser's install-app option. Its profiles share storage with the same browser/origin. The service worker uses network-first loading and a versioned offline cache of static interface files. It does not cache the hotkey bridge or manage WebHID/profile data.
 
-GitHub Pages deployment is defined in [pages.yml](.github/workflows/pages.yml): set **Settings → Pages → Build and deployment → Source** to **GitHub Actions** (and restrict the `github-pages` environment to `main` if manual runs should deploy only from `main`). Each run stages `dist/` with `scripts/stage-pages.mjs` using the commit SHA so installed PWAs refresh their offline cache on every deploy.
+GitHub Pages deployment is defined in [pages.yml](.github/workflows/pages.yml): set **Settings → Pages → Build and deployment → Source** to **GitHub Actions** (and restrict the `github-pages` environment to `main` if manual runs should deploy only from `main`). Each run first runs `npm test`, then stages `dist/` with `scripts/stage-pages.mjs` using the commit SHA so installed PWAs refresh their offline cache on every deploy. Staging refuses an output folder that is, contains or sits inside `dist/`, builds into a temporary folder and replaces the output only after validation (exact import-map/service-worker module sets, stamped tokens, Content-Security-Policy hashes for the inline import map and theme script).
 
 All 18 JavaScript modules, the entry script, and CSS use the same release token through an import map. Update package version, import map, entry/CSS tokens, snapshot metadata, and service worker VERSION together. Release-graph tests check module coverage and cycles.
 
@@ -155,6 +156,7 @@ Protocol observations came from the [manufacturer's browser tool](https://leobog
 - VID 0C45; PID 80A1 for wired A80RT U, 80A2 for A80RT, FEFC for A80RT U Dongle. Product identity must also match; shared PIDs alone are insufficient.
 - Read blocks: device 0x10/32, settings 0x11/32, keymap 0x12/512, lighting 0x13/16, colors 0x14/512, macro 0x15/1024, Fn 0x16/512, RT 0x17/1024, DKS 0x18/1024. Physical macro capacity has not been measured; 1,024 bytes is the source-derived read region.
 - Request header: AA/command/count/offsetLE/00/final/00, payload at byte 8. Reads may retry once; writes and controls never retry. Unrelated command/offset replies are ignored. Matching write replies with invalid count, flags, or length fail closed. ACK payload echo is not assumed.
+- Apply re-reads every block it is about to write, plus the blocks that hold references into them (key and Fn layers for macros and DKS; macros, DKS and switch ids for key layers; key layers and DKS for switch changes), and aborts before the first write frame if any differs from the snapshot. The draft is kept; nothing is sent. Fn is only ever read. After writing, the read-back must match the whole written block (decoded macros/DKS patterns), not only the edited fields; a difference is reported as an external write during Apply. Recovery re-applies only the edited fields onto a fresh read (field-level three-way merge).
 - Only one transaction owns a transport at a time. Genuine device snapshots carry provenance that JSON cannot recreate. Session/write epochs prevent stale snapshots after writes or reconnects. Firmware attestation requires a complete current-session device response.
 - Mapped configuration commands 0x21–0x28, except Fn 0x26, use strict header validation and changed-field readback on the qualified wired interface. Arbitrary opcodes and compact maintenance commands remain blocked.
 - Codecs preserve unknown bytes and reject invalid fields/references. Physical slots are non-contiguous: W 34, Backspace 92, PgDn 108.
@@ -168,7 +170,7 @@ Manufacturer cloud libraries, music sync, calibration, reset, and firmware updat
 - **0.3.6:** installable PWA and offline interface caching.
 - **0.3.5:** draft context, macro ownership, DKS/profile validation, and import-race fixes. See the [historical correctness notes](docs/0.3.5-correctness.md).
 
-These older version numbers describe project history. The current release is **1.0.0** ([release notes](docs/release-1.0.0.md), [changelog](CHANGELOG.md)); see also the notes for [0.4.0-beta.14](docs/release-0.4.0-beta.14.md), [0.4.0-beta.13](docs/release-0.4.0-beta.13.md), [0.4.0-beta.12](docs/release-0.4.0-beta.12.md), [0.4.0-beta.11](docs/release-0.4.0-beta.11.md), [0.4.0-beta.10](docs/release-0.4.0-beta.10.md), [0.4.0-beta.9](docs/release-0.4.0-beta.9.md), [0.4.0-beta.8](docs/release-0.4.0-beta.8.md), [0.4.0-beta.7](docs/release-0.4.0-beta.7.md), [0.4.0-beta.6](docs/release-0.4.0-beta.6.md), [0.4.0-beta.5](docs/release-0.4.0-beta.5.md), [0.4.0-beta.4](docs/release-0.4.0-beta.4.md) and [0.4.0-beta.3](docs/release-0.4.0-beta.3.md).
+These older version numbers describe project history. The current release is **1.1.3** ([release notes](docs/release-1.1.3.md), [changelog](CHANGELOG.md)); see also the notes for [1.1.2](docs/release-1.1.2.md), [1.1.1](docs/release-1.1.1.md), [1.1.0](docs/release-1.1.0.md), [1.0.0](docs/release-1.0.0.md), [0.4.0-beta.14](docs/release-0.4.0-beta.14.md), [0.4.0-beta.13](docs/release-0.4.0-beta.13.md), [0.4.0-beta.12](docs/release-0.4.0-beta.12.md), [0.4.0-beta.11](docs/release-0.4.0-beta.11.md), [0.4.0-beta.10](docs/release-0.4.0-beta.10.md), [0.4.0-beta.9](docs/release-0.4.0-beta.9.md), [0.4.0-beta.8](docs/release-0.4.0-beta.8.md), [0.4.0-beta.7](docs/release-0.4.0-beta.7.md), [0.4.0-beta.6](docs/release-0.4.0-beta.6.md), [0.4.0-beta.5](docs/release-0.4.0-beta.5.md), [0.4.0-beta.4](docs/release-0.4.0-beta.4.md) and [0.4.0-beta.3](docs/release-0.4.0-beta.3.md).
 
 ## Troubleshooting
 

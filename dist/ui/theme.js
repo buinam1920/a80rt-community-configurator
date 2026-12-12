@@ -129,11 +129,19 @@ function canvasOf(source,width,height,maxEdge){
 }
 const canvasBlob=(canvas,type='image/webp',quality=.9)=>new Promise(resolve=>canvas.toBlob(resolve,type,quality));
 // Khung hình đầu của GIF: dùng khi người dùng dừng ảnh động hoặc hệ thống bật giảm chuyển động.
+// The image, its URL and the cache are captured on entry and checked again after decoding: a
+// frame for an image the user has since replaced is thrown away (its own blob URL revoked) and
+// never revokes or overwrites the frame cached for the current image.
 async function stillFrame(){
   if(stillUrl&&stillFor===media)return stillUrl;
-  const img=await loadImage(mediaUrl),blob=await canvasBlob(canvasOf(img,img.naturalWidth,img.naturalHeight,MAX_EDGE),'image/png');
+  const item=media,source=mediaUrl;
+  const img=await loadImage(source),blob=await canvasBlob(canvasOf(img,img.naturalWidth,img.naturalHeight,MAX_EDGE),'image/png');
+  const url=URL.createObjectURL(blob);
+  if(media!==item||mediaUrl!==source){URL.revokeObjectURL(url);throw new DOMException('Background image changed.','AbortError');}
+  // Another request for this same image finished first: keep its frame.
+  if(stillUrl&&stillFor===item){URL.revokeObjectURL(url);return stillUrl;}
   if(stillUrl)URL.revokeObjectURL(stillUrl);
-  stillUrl=URL.createObjectURL(blob);stillFor=media;return stillUrl;
+  stillUrl=url;stillFor=item;return url;
 }
 async function renderBackground(){
   let layer=$('app-bg');
@@ -147,10 +155,18 @@ async function renderBackground(){
     return;
   }
   let img=layer.querySelector('img');if(!img){img=document.createElement('img');img.alt='';img.decoding='async';layer.replaceChildren(img);}
-  const animated=media.type==='image/gif'||media.type==='image/webp';
-  const url=animated&&motionStopped()?await stillFrame().catch(()=>mediaUrl):mediaUrl;
+  const animated=media.type==='image/gif'||media.type==='image/webp',item=media,token=++backgroundToken;
+  let url=mediaUrl;
+  if(animated&&motionStopped()){
+    url=await stillFrame().catch(()=>mediaUrl);
+    // The user may have unpaused (or changed the image) while the still frame was drawn:
+    // only the newest request whose conditions still hold may set the frame.
+    if(token!==backgroundToken||media!==item||!motionStopped()||$('app-bg')?.querySelector('img')!==img)return;
+  }
   if(img.getAttribute('src')!==url)img.src=url;
 }
+// Each render/preview request gets a number; an older request that finishes late is dropped.
+let backgroundToken=0,previewToken=0;
 function setMedia(next){
   if(mediaUrl)URL.revokeObjectURL(mediaUrl);
   media=next;mediaUrl=next?URL.createObjectURL(next.blob):null;
@@ -183,9 +199,25 @@ function renderControls(){
   const current=preview.firstElementChild;
   if(current?.dataset?.src!==mediaUrl){
     const el=document.createElement(isVideo(media)?'video':'img');
-    if(isVideo(media))Object.assign(el,{muted:true,loop:true,playsInline:true,autoplay:true});else el.alt='';
+    if(isVideo(media))Object.assign(el,{muted:true,loop:true,playsInline:true,autoplay:!motionStopped()});else el.alt='';
     el.dataset.src=mediaUrl;el.src=mediaUrl;preview.replaceChildren(el);
   }
+  void syncPreviewMotion();
+}
+// Bản xem trước trong hộp Giao diện theo cùng thiết lập "Dừng ảnh động" / giảm chuyển động của
+// hệ thống như nền chính: video dừng, GIF/WebP động hiện khung hình đầu. Hộp đóng thì video dừng.
+async function syncPreviewMotion(){
+  const preview=$('theme-preview'),el=preview?.firstElementChild,item=media;if(!el||!item||el.dataset?.src!==mediaUrl)return;
+  const stopped=motionStopped()||!$('theme-dialog')?.open;
+  if(isVideo(item)){el.autoplay=!motionStopped();if(stopped||document.hidden)el.pause?.();else el.play?.()?.catch?.(()=>{});return;}
+  if(item.type!=='image/gif'&&item.type!=='image/webp')return;
+  const token=++previewToken;let url=mediaUrl;
+  if(motionStopped()){
+    url=await stillFrame().catch(()=>mediaUrl);
+    // Unpaused, reduced motion turned off, another image or another preview element meanwhile: keep the animation.
+    if(token!==previewToken||media!==item||!motionStopped()||preview.firstElementChild!==el||el.dataset?.src!==mediaUrl)return;
+  }
+  if(media===item&&el.getAttribute?.('src')!==url)el.src=url;
 }
 function commit(patch){settings=normalizeSettings({...settings,...patch});saveSettings();applyVars();renderControls();void renderBackground();}
 
@@ -264,7 +296,8 @@ function wire(){
   const close=$('theme-close');const svg=icon('close');if(svg)close.replaceChildren(svg);
   const swatches=$('theme-swatches');
   for(const [color,label]of SWATCHES){const b=document.createElement('button');b.type='button';b.className='theme-swatch';b.dataset.color=color;b.style.setProperty('--swatch',color);b.setAttribute('aria-label',label);b.title=label;b.addEventListener('click',()=>commit({accent:color}));swatches.append(b);}
-  open.addEventListener('click',()=>{renderControls();status('');dialog.showModal();});
+  open.addEventListener('click',()=>{status('');dialog.showModal();renderControls();});
+  dialog.addEventListener('close',()=>void syncPreviewMotion());
   close.addEventListener('click',()=>dialog.close());
   dialog.addEventListener('click',event=>{if(event.target===dialog)dialog.close();});
   $('theme-pick').addEventListener('click',()=>$('theme-file').click());
@@ -279,9 +312,9 @@ function wire(){
   $('theme-import').addEventListener('click',()=>$('theme-import-file').click());
   $('theme-import-file').addEventListener('change',event=>{const file=event.target.files?.[0];event.target.value='';if(file)void importTheme(file);});
   $('theme-reset').addEventListener('click',()=>void resetTheme());
-  reducedMotion?.addEventListener?.('change',()=>void renderBackground());
+  reducedMotion?.addEventListener?.('change',()=>{void renderBackground();void syncPreviewMotion();});
   // Ẩn cửa sổ thì dừng video nền cho nhẹ máy.
-  document.addEventListener('visibilitychange',()=>{const video=$('app-bg')?.querySelector('video');if(!video)return;if(document.hidden||motionStopped())video.pause();else video.play().catch(()=>{});});
+  document.addEventListener('visibilitychange',()=>{void syncPreviewMotion();const video=$('app-bg')?.querySelector('video');if(!video)return;if(document.hidden||motionStopped())video.pause();else video.play().catch(()=>{});});
 }
 
 if(typeof document!=='undefined'&&typeof window!=='undefined'&&typeof indexedDB!=='undefined'){

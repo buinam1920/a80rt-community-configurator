@@ -32,12 +32,12 @@ class Element {
   async trigger(type,event={}){await this.listeners.get(type)?.(event);}
 }
 const settle=async()=>{for(let i=0;i<40;i++)await new Promise(resolve=>setImmediate(resolve));};
-async function host(tag,{permitted,requestDevice}){
+async function host(tag,{permitted,requestDevice,locks}){
   const elements=new Map(),get=id=>{if(!elements.has(id))elements.set(id,new Element());return elements.get(id);};
   const old={document:globalThis.document,window:globalThis.window,navigator:Object.getOwnPropertyDescriptor(globalThis,'navigator')};
   const hid=new EventTarget();hid.getDevices=async()=>permitted;hid.requestDevice=requestDevice??(async()=>{throw new Error('chooser must not open');});
   globalThis.document={getElementById:get,createElement:()=>new Element(),createTextNode:text=>({textContent:text}),title:'A80RT Configurator'};
-  globalThis.window={isSecureContext:true};Object.defineProperty(globalThis,'navigator',{configurable:true,value:{hid}});
+  globalThis.window={isSecureContext:true};Object.defineProperty(globalThis,'navigator',{configurable:true,value:locks?{hid,locks}:{hid}});
   const interval=globalThis.setInterval;let batteryPoll,batteryInterval;
   globalThis.setInterval=(callback,ms,...args)=>{if(callback.name==='pollBattery'){batteryPoll=callback;batteryInterval=ms;}return interval(callback,ms,...args);};
   try{await import(`../dist/app.js?${tag}`);await settle();}finally{globalThis.setInterval=interval;}
@@ -175,9 +175,49 @@ test('a manual disconnect after a link loss stops automatic reconnection',async(
   const device=new SleepyReceiver(80),{get,restore}=await host('relink-stop',{permitted:[device]});
   try{
     device.asleep=true;device.linkLoss();await settle();
+    // The reader is gone while the app retries, but the user must still see a way to stop it.
+    assert.equal(get('disconnect-button').hidden,false,'Stop stays visible while retrying');
+    assert.equal(get('disconnect-button').disabled,false);
+    assert.equal(get('disconnect-button').textContent,'Dừng tự kết nối');
     await get('disconnect-button').trigger('click');device.asleep=false;
+    assert.equal(get('disconnect-button').hidden,true,'nothing left to stop');
+    assert.match(get('message').textContent,/Đã dừng tự kết nối lại/);
     const before=device.sent.length;await wait(3300);await settle();
     assert.equal(device.sent.length,before,'no traffic after the user disconnected');
+  }finally{await restore();}
+});
+
+test('Stop works between retries: the pause is set before cleanup, and a retry already opening the receiver is abandoned',async()=>{
+  const device=new SleepyReceiver(80),{get,restore}=await host('relink-stop-race',{permitted:[device]});
+  try{
+    device.asleep=true;device.linkLoss();await settle();
+    // Let the first retry open the receiver; press Stop while that retry is still in flight.
+    const open=device.open.bind(device);let release;
+    device.open=()=>new Promise(resolve=>{release=()=>resolve(open());});
+    await wait(2700);assert.ok(release,'a retry is opening the receiver');
+    const stopping=get('disconnect-button').trigger('click');
+    device.asleep=false;release();await stopping;await settle();
+    assert.equal(device.opened,false,'the abandoned retry closed the receiver again');
+    assert.equal(get('disconnect-button').hidden,true);
+    const before=device.sent.length;await wait(3000);await settle();
+    assert.equal(device.sent.length,before,'no traffic after Stop');
+    assert.doesNotMatch(get('message').textContent,/Đã đọc đủ 9/);
+  }finally{await restore();}
+});
+
+test('a manual connect after Stop clears the pause, so a later link loss reconnects by itself again',async()=>{
+  const device=new SleepyReceiver(80),{get,meta,restore}=await host('relink-resume',{permitted:[device],requestDevice:async()=>[device]});
+  try{
+    device.asleep=true;device.linkLoss();await settle();
+    await get('disconnect-button').trigger('click');
+    device.asleep=false;await get('connect-button').trigger('click');await settle();
+    assert.equal(device.opened,true,'manual connect opened the receiver');
+    assert.equal(get('disconnect-button').textContent,'Ngắt kết nối');
+    device.asleep=true;device.linkLoss();await settle();
+    assert.equal(get('disconnect-button').hidden,false,'retrying again after the new link loss');
+    device.asleep=false;await wait(3300);await settle();
+    assert.match(get('message').textContent,/Đã đọc đủ 9/,'reconnected and read automatically');
+    assert.equal(meta()['Pin'],'80%');
   }finally{await restore();}
 });
 
@@ -228,11 +268,14 @@ test('the last battery value is saved and shown, marked, when the receiver opens
   const store=new Map(),oldStorage=Object.getOwnPropertyDescriptor(globalThis,'localStorage');
   Object.defineProperty(globalThis,'localStorage',{configurable:true,value:{getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
   try{
-    const awake=new Receiver(64),first=await host('battery-save',{permitted:[awake]});
+    // The exe's native HID shim gives each receiver an opaque id (hash of its device path).
+    const awake=new Receiver(64);awake.nativeId='a1b2c3d4e5f60718';const first=await host('battery-save',{permitted:[awake]});
     try{assert.equal(first.meta()['Pin'],'64%');}finally{await first.restore();}
-    assert.equal(JSON.parse(store.get('a80rt-last-battery')).value,64,'last reading saved');
+    const saved=JSON.parse(store.get('a80rt-last-battery')),key='3141:65276:a1b2c3d4e5f60718';
+    assert.equal(saved.schema,3);assert.deepEqual(Object.keys(saved.devices),[key],'saved per physical receiver');
+    assert.equal(saved.devices[key].value,64,'last reading saved');assert.ok(Number.isFinite(saved.devices[key].at),'with its time');
     // Next start: the receiver opens but the keyboard does not answer the configuration read.
-    const asleep=new Receiver(64);asleep.sendReport=async()=>{throw new Error('keyboard asleep');};
+    const asleep=new Receiver(64);asleep.nativeId='a1b2c3d4e5f60718';asleep.sendReport=async()=>{throw new Error('keyboard asleep');};
     const second=await host('battery-restore',{permitted:[asleep]});
     try{
       assert.equal(second.get('battery-chip').hidden,false,'saved value shown');
@@ -272,4 +315,271 @@ test('a sleeping keyboard is retried every 2.5 s without backing off, shown as a
     assert.equal(get('battery-chip').dataset.stale,'false');
     assert.match(get('message').textContent,/Đã đọc đủ 9/);
   }finally{await restore();}
+});
+
+// ---------- 1.1.3: sleep/wake recovery, battery scoping ----------
+const withStore=async(run)=>{
+  const store=new Map(),oldStorage=Object.getOwnPropertyDescriptor(globalThis,'localStorage');
+  Object.defineProperty(globalThis,'localStorage',{configurable:true,value:{getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
+  try{return await run(store);}finally{if(oldStorage)Object.defineProperty(globalThis,'localStorage',oldStorage);else delete globalThis.localStorage;}
+};
+
+test('a transient error during the full read does not leave polling stuck on battery only: the next answer retries the read',async()=>{
+  const device=new Receiver(70),send=device.sendReport.bind(device);let failColors=1;
+  device.sendReport=async(id,packet)=>{if(packet[1]===0x14&&failColors>0){failColors--;device.sent.push(packet.slice());throw new Error('transient HID error');}return send(id,packet);};
+  const {get,meta,pollBattery,restore}=await host('transient-read',{permitted:[device]});
+  try{
+    assert.match(get('message').textContent,/Đọc chưa hoàn tất/,'the first automatic read failed part way');
+    assert.equal(meta()['Pin'],'70%','battery still shown');
+    await pollBattery();await settle();
+    assert.match(get('message').textContent,/Đã đọc đủ 9/,'the next battery answer retried the full read');
+    assert.ok(device.sent.every(packet=>packet[0]===0xaa&&packet[1]>=0x10&&packet[1]<=0x18),'only reads');
+  }finally{await restore();}
+});
+
+test('automatic full reads are bounded: after 3 failed tries polling stays battery-only and says so',async()=>{
+  const device=new Receiver(70),send=device.sendReport.bind(device);
+  device.sendReport=async(id,packet)=>{if(packet[1]===0x14){device.sent.push(packet.slice());throw new Error('transient HID error');}return send(id,packet);};
+  const {get,pollBattery,restore}=await host('bounded-read',{permitted:[device]});
+  try{
+    const fullReads=()=>device.sent.filter(packet=>packet[1]===0x14).length;
+    assert.equal(fullReads(),1,'start read is try 1');
+    await pollBattery();await settle();await pollBattery();await settle();
+    assert.equal(fullReads(),3,'two more tries on the next answers');
+    assert.match(get('message').textContent,/Chưa đọc được cấu hình sau 3 lần tự thử/);
+    await pollBattery();await settle();await pollBattery();await settle();
+    assert.equal(fullReads(),3,'no further automatic full reads');
+    assert.equal(get('read-button').disabled,false,'manual Read stays available');
+  }finally{await restore();}
+});
+
+test('a user-cancelled read is not restarted by the next battery answer',async()=>{
+  const device=new Receiver(70),send=device.sendReport.bind(device);let hold=true;
+  device.sendReport=async()=>{throw new Error('keyboard asleep');};
+  const {get,pollBattery,restore}=await host('cancelled-read',{permitted:[device]});
+  try{
+    // The keyboard wakes; the automatic read stalls on the colors block and the user presses Stop.
+    device.sendReport=async(id,packet)=>{if(packet[1]===0x14&&hold){device.sent.push(packet.slice());return;}return send(id,packet);};
+    const polling=pollBattery();await settle();
+    assert.equal(get('cancel-button').hidden,false,'reading');
+    await get('cancel-button').trigger('click');await polling;await settle();
+    assert.match(get('message').textContent,/Đã dừng đọc/);
+    hold=false;const before=device.sent.filter(packet=>packet[1]===0x14).length;
+    await pollBattery();await settle();
+    assert.equal(device.sent.filter(packet=>packet[1]===0x14).length,before,'no automatic re-read after the user stopped it');
+    await get('read-button').trigger('click');await settle();
+    assert.match(get('message').textContent,/Đã đọc đủ 9/,'a manual read still works');
+  }finally{await restore();}
+});
+
+test('silence (no 55 FC 04) is shown as asleep with the last battery, and waking reads fresh battery',async()=>{
+  const device=new Receiver(80),send=device.sendReport.bind(device);
+  const {get,meta,pollBattery,restore}=await host('silent-sleep',{permitted:[device]});
+  try{
+    device.sendReport=async()=>{throw new Error('no answer');};
+    await pollBattery();await settle();
+    assert.match(get('connection-pill').children.at(-1).textContent,/Bàn phím đang ngủ/);
+    assert.match(get('next-copy').textContent,/khoảng vài giây/,'reconnect timing is worded as approximate');
+    assert.match(meta()['Pin'],/^80% · lần cuối/);
+    device.sendReport=send;device.blocks.device[17]=79;
+    await pollBattery();await settle();
+    assert.equal(meta()['Pin'],'79%');assert.doesNotMatch(get('connection-pill').children.at(-1).textContent,/đang ngủ/);
+  }finally{device.sendReport=send;await restore();}
+});
+
+test('an invalid battery byte keeps the last known value, marked stale, instead of clearing it',async()=>{
+  const device=new Receiver(80),{get,meta,pollBattery,restore}=await host('battery-invalid',{permitted:[device]});
+  try{
+    device.blocks.device[17]=200;await pollBattery();await settle();
+    assert.equal(get('battery-chip').hidden,false);assert.equal(get('battery-chip').dataset.stale,'true');
+    assert.match(meta()['Pin'],/^80% · lần cuối/);
+  }finally{await restore();}
+});
+
+test('a saved battery from the old unscoped format is not shown for a receiver that has no reading of its own',async()=>{
+  await withStore(async store=>{
+    store.set('a80rt-last-battery',JSON.stringify({value:42,at:Date.now()}));
+    const asleep=new Receiver(64);asleep.sendReport=async()=>{throw new Error('keyboard asleep');};
+    const hosted=await host('battery-legacy',{permitted:[asleep]});
+    try{assert.equal(hosted.meta()['Pin'],'Đọc cấu hình để xem','no borrowed value');assert.doesNotMatch(globalThis.document.title,/🔋/);}
+    finally{await hosted.restore();}
+  });
+});
+
+test('switching from the receiver to the USB cable clears the receiver battery from the page and the tray',async()=>{
+  const originalFetch=globalThis.fetch,originalEvents=globalThis.EventSource,posts=[];
+  globalThis.fetch=async(url,options)=>{if(url==='./hotkeys/state')posts.push(JSON.parse(options.body));return {ok:true,json:async()=>url==='./hotkeys/config'?{tray:true,bindable:false}:{known:true}};};
+  globalThis.EventSource=class {};
+  const receiver=new Receiver(55),wired=new Receiver(16);Object.assign(wired,{productId:0x80a1,productName:'A80RT U'});
+  wired.collections=[{usagePage:0xff68,usage:0x61,inputReports:[{reportId:0,items:[{reportSize:8,reportCount:64}]}],outputReports:[{reportId:0,items:[{reportSize:8,reportCount:64}]}]}];
+  const permitted=[receiver];let hosted;
+  try{
+    hosted=await host('battery-to-wired',{permitted});
+    assert.equal(hosted.meta()['Pin'],'55%');
+    const gone=new Event('disconnect');gone.device=receiver;hosted.hid.dispatchEvent(gone);await settle();
+    assert.equal(hosted.get('battery-chip').dataset.stale,'true','unplugged receiver: last known');
+    permitted.splice(0,1,wired);hosted.hid.dispatchEvent(new Event('connect'));await wait(900);await settle();
+    assert.ok(wired.opened,'cable connected');
+    assert.equal(hosted.get('battery-chip').hidden,true,'no receiver battery on the wired session');
+    assert.equal(hosted.meta()['Pin'],undefined);
+    assert.equal(posts.at(-1).battery,-1,'tray cleared too');
+    assert.doesNotMatch(globalThis.document.title,/🔋/);
+  }finally{try{await hosted?.restore();}finally{globalThis.fetch=originalFetch;if(originalEvents===undefined)delete globalThis.EventSource;else globalThis.EventSource=originalEvents;}}
+});
+
+// ---------- 1.1.3 re-review ----------
+test('two receivers of the same model never share a saved battery; WebHID without a device id saves none',async()=>{
+  await withStore(async store=>{
+    const first=new Receiver(64);first.nativeId='1111111111111111';
+    const a=await host('battery-two-receivers-a',{permitted:[first]});
+    try{assert.equal(a.meta()['Pin'],'64%');}finally{await a.restore();}
+    const second=new Receiver(64);second.nativeId='2222222222222222';second.sendReport=async()=>{throw new Error('keyboard asleep');};
+    const b=await host('battery-two-receivers-b',{permitted:[second]});
+    try{assert.equal(b.meta()['Pin'],'Đọc cấu hình để xem','the second receiver does not show the first one\'s battery');assert.doesNotMatch(globalThis.document.title,/🔋/);}
+    finally{await b.restore();}
+    store.clear();
+    const web=new Receiver(58),c=await host('battery-webhid-nosave',{permitted:[web]});
+    try{assert.equal(c.meta()['Pin'],'58%','shown while this device is open');}finally{await c.restore();}
+    assert.deepEqual(JSON.parse(store.get('a80rt-last-battery')??'{"devices":{}}').devices,{},'nothing saved without a per-device id');
+  });
+});
+
+test('in one page, a different receiver of the same model opened later does not inherit the last battery',async()=>{
+  const a=new Receiver(64),b=new Receiver(64);b.sendReport=async()=>{throw new Error('keyboard asleep');};
+  const permitted=[a],hosted=await host('battery-swap-receiver',{permitted});
+  try{
+    assert.equal(hosted.meta()['Pin'],'64%');
+    const gone=new Event('disconnect');gone.device=a;hosted.hid.dispatchEvent(gone);await settle();
+    assert.equal(hosted.get('battery-chip').dataset.stale,'true');
+    permitted.splice(0,1,b);hosted.hid.dispatchEvent(new Event('connect'));await wait(900);await settle();
+    assert.ok(b.opened,'the other receiver is open');
+    assert.equal(hosted.get('battery-chip').hidden,true,'no borrowed battery');
+  }finally{await hosted.restore();}
+});
+
+test('battery reports to the tray are numbered and carry the real reading time; a restated reading keeps its time and stale flag',async()=>{
+  const originalFetch=globalThis.fetch,originalEvents=globalThis.EventSource,posts=[],sources=[];
+  globalThis.fetch=async(url,options)=>{if(url==='./hotkeys/state')posts.push(JSON.parse(options.body));return {ok:true,json:async()=>url==='./hotkeys/config'?{tray:true,bindable:false}:{known:true}};};
+  globalThis.EventSource=class {constructor(){sources.push(this);}};
+  const device=new Receiver(80),send=device.sendReport;let hosted;
+  try{
+    hosted=await host('battery-tray-seq',{permitted:[device]});
+    await hosted.pollBattery();await settle();
+    const fresh=posts.at(-1);assert.equal(fresh.battery,80);assert.equal(fresh.batteryStale,false);
+    assert.ok(Number.isFinite(fresh.batteryAt)&&fresh.batteryAt>0,'reading time sent');
+    device.sendReport=async()=>{throw new Error('asleep');};await hosted.pollBattery();await settle();
+    await wait(5);sources[0].onopen?.();await settle();// bridge reconnect / focus: restates the last reading
+    const restated=posts.at(-1);
+    assert.equal(restated.batteryStale,true,'still marked last known');assert.equal(restated.batteryAt,fresh.batteryAt,'with the time it was read, not now');
+    const seqs=posts.map(post=>post.seq);assert.ok(seqs.every((seq,i)=>Number.isInteger(seq)&&(i===0||seq>seqs[i-1])),'strictly increasing sequence numbers');
+  }finally{device.sendReport=send;try{await hosted?.restore();}finally{globalThis.fetch=originalFetch;if(originalEvents===undefined)delete globalThis.EventSource;else globalThis.EventSource=originalEvents;}}
+});
+
+test('Connect during a slow close of the old receiver handle waits for it, so the old close cannot kill the new session; Stop stays usable',async()=>{
+  const device=new SleepyReceiver(80);let finishClose=null;
+  const {get,meta,restore}=await host('slow-close',{permitted:[device],requestDevice:async()=>[device]});
+  try{
+    const close=device.close.bind(device);
+    device.close=()=>new Promise(resolve=>{finishClose=()=>{finishClose=null;resolve(close());};});
+    device.asleep=true;device.linkLoss();await settle();
+    assert.ok(finishClose,'the old handle is still closing');
+    assert.equal(get('disconnect-button').hidden,false,'Stop reconnecting is shown during the close');assert.equal(get('disconnect-button').disabled,false);
+    device.close=close;device.asleep=false;
+    const connecting=get('connect-button').trigger('click');await settle();
+    assert.equal(device.opened,true,'old handle still open: the new session has not reopened it yet');
+    finishClose();await connecting;await settle();
+    assert.equal(device.opened,true,'the new session survived the old close');
+    await get('read-button').trigger('click');await settle();
+    assert.match(get('message').textContent,/Đã đọc đủ 9/,'and it works');assert.equal(meta()['Pin'],'80%');
+  }finally{finishClose?.();await restore();}
+});
+
+test('a read the user stopped is not restarted after the receiver is reopened automatically (link loss), until the user asks',async()=>{
+  const device=new SleepyReceiver(70),base=device.sendReport.bind(device);let silent=true,hold=true;
+  device.sendReport=async(id,packet)=>{if(silent){device.sent.push(packet.slice());throw new Error('keyboard asleep');}if(packet[1]===0x14&&hold&&!device.asleep){device.sent.push(packet.slice());return;}return base(id,packet);};
+  const {get,pollBattery,restore}=await host('stop-intent-relink',{permitted:[device]});
+  try{
+    silent=false;const polling=pollBattery();await settle();
+    assert.equal(get('cancel-button').hidden,false,'automatic read running');
+    await get('cancel-button').trigger('click');await polling;await settle();
+    assert.match(get('message').textContent,/Đã dừng đọc/);hold=false;
+    device.asleep=true;device.linkLoss();await settle();
+    device.asleep=false;const before=device.sent.filter(packet=>packet[1]===0x14).length;
+    await wait(3300);await settle();
+    assert.equal(device.opened,true,'reconnected by itself');
+    assert.equal(device.sent.filter(packet=>packet[1]===0x14).length,before,'no automatic full read on the reopened receiver');
+    assert.doesNotMatch(get('message').textContent,/Đã đọc đủ 9/);
+    await get('read-button').trigger('click');await settle();
+    assert.match(get('message').textContent,/Đã đọc đủ 9/,'a manual Read clears the stop');
+  }finally{await restore();}
+});
+
+test('waking after silence re-reads the configuration when the old read has no draft changes, but never over a draft',async()=>{
+  const sessions=new Set(),diff=ConfigSession.prototype.diff;
+  ConfigSession.prototype.diff=function(){sessions.add(this);return diff.call(this);};
+  const device=new Receiver(80),send=device.sendReport.bind(device),reads=()=>device.sent.filter(packet=>packet[1]===0x14&&packet[3]===0&&packet[4]===0).length;
+  let hosted;
+  try{
+    hosted=await host('wake-reread',{permitted:[device]});
+    assert.match(hosted.get('message').textContent,/Đã đọc đủ 9/);
+    device.sendReport=async()=>{throw new Error('no answer');};await hosted.pollBattery();await settle();
+    assert.match(hosted.get('connection-pill').children.at(-1).textContent,/đang ngủ/);
+    device.blocks.colors[137]^=1;// changed elsewhere while it slept
+    device.sendReport=send;let before=reads();
+    await hosted.pollBattery();await settle();
+    assert.equal(reads(),before+1,'woken keyboard is read again even though a clean snapshot existed');
+    assert.match(hosted.get('message').textContent,/Đã đọc đủ 9/);
+    await hosted.pollBattery();await settle();assert.equal(reads(),before+1,'only once per wake');
+    // A draft with changes is never replaced by a wake read.
+    const session=[...sessions].at(-1);session.transaction({rt:[{slot:34,field:'actuationMm',value:0.45}]});
+    device.sendReport=async()=>{throw new Error('no answer');};await hosted.pollBattery();await settle();
+    device.sendReport=send;before=reads();await hosted.pollBattery();await settle();
+    assert.equal(reads(),before,'no wake read over a draft');assert.ok(session.diff().length>0);
+  }finally{ConfigSession.prototype.diff=diff;device.sendReport=send;await hosted?.restore();}
+});
+
+// Minimal Web Locks: one exclusive holder per name, shared by every "window" that uses it.
+class WebLocks {
+  held=new Set();
+  async request(name,options,callback){
+    if(this.held.has(name)){if(options?.ifAvailable)return callback(null);throw new Error('exclusive wait not modelled');}
+    this.held.add(name);try{return await callback({name});}finally{this.held.delete(name);}
+  }
+}
+test('Stop while the old receiver handle is still closing after link loss keeps the Web Lock until the close finishes',async()=>{
+  const locks=new WebLocks(),device=new SleepyReceiver(80);let finishClose=null;
+  const secondWindow=()=>locks.request('a80rt-keyboard',{ifAvailable:true},lock=>!!lock);
+  const {get,restore}=await host('stop-during-slow-close',{permitted:[device],locks});
+  try{
+    assert.equal(device.opened,true);assert.equal(await secondWindow(),false,'this window holds the keyboard lock');
+    const close=device.close.bind(device);
+    device.close=()=>new Promise(resolve=>{finishClose=()=>{finishClose=null;resolve(close());};});
+    device.asleep=true;device.linkLoss();await settle();
+    assert.ok(finishClose,'the old HID handle is still closing');assert.equal(get('disconnect-button').hidden,false);
+    let stopped=false;const stopping=get('disconnect-button').trigger('click').then(()=>{stopped=true;});await settle();
+    assert.equal(get('disconnect-button').hidden,true,'Stop takes effect in the UI at once');
+    assert.equal(device.opened,true,'handle still open');
+    assert.equal(await secondWindow(),false,'a second window cannot take the keyboard while the HID handle is open');
+    assert.equal(stopped,false);
+    finishClose();await stopping;await settle();
+    assert.equal(device.opened,false);assert.match(get('message').textContent,/Đã dừng tự kết nối lại/);
+    assert.equal(await secondWindow(),true,'released once the handle is closed');
+    await wait(3000);await settle();assert.equal(device.opened,false,'no reconnect after Stop');
+  }finally{finishClose?.();await restore();}
+});
+test('Connect during the Stop wait for a slow close keeps the lock for the new session instead of dropping it',async()=>{
+  const locks=new WebLocks(),device=new SleepyReceiver(80);let finishClose=null;
+  const secondWindow=()=>locks.request('a80rt-keyboard',{ifAvailable:true},lock=>!!lock);
+  const {get,restore}=await host('connect-during-stop-wait',{permitted:[device],requestDevice:async()=>[device],locks});
+  try{
+    const close=device.close.bind(device);
+    device.close=()=>new Promise(resolve=>{finishClose=()=>{finishClose=null;resolve(close());};});
+    device.asleep=true;device.linkLoss();await settle();
+    const stopping=get('disconnect-button').trigger('click');await settle();
+    device.close=close;device.asleep=false;
+    const connecting=get('connect-button').trigger('click');await settle();
+    finishClose();await stopping;await connecting;await settle();
+    assert.equal(device.opened,true,'the new session is open');
+    assert.equal(await secondWindow(),false,'and still holds the keyboard lock');
+  }finally{finishClose?.();await restore();}
 });

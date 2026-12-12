@@ -29,6 +29,9 @@ jobs:
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
+      # Never deploy a build whose test suite fails (Windows-only exe tests skip on Ubuntu).
+      - name: Run tests
+        run: npm test
       - name: Stage dist with unique PWA cache revision
         run: node scripts/stage-pages.mjs _site "${GITHUB_SHA::7}"
       - name: Setup Pages
